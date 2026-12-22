@@ -1,6 +1,6 @@
 [Unit]
 Description=PF Telemost support bot (pf-ya_bot)
-Documentation=https://github.com/infars/pf-ya_bot
+Documentation=https://github.com/m5242/pf-ya_bot
 After=network-online.target
 Wants=network-online.target
 
@@ -21,4 +21,4 @@ ProtectHome=read-only
 ReadWritePaths=/home/m5242/projects/pf-ya_bot
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target
