@@ -42,6 +42,12 @@ class Store:
                 task_id    INTEGER NOT NULL,
                 PRIMARY KEY (user_login, thread_id)
             );
+            CREATE TABLE IF NOT EXISTS message_task (
+                user_login TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                task_id    INTEGER NOT NULL,
+                PRIMARY KEY (user_login, message_id)
+            );
             """
         )
         self._conn.commit()
@@ -77,6 +83,29 @@ class Store:
                 (user_login, thread_id, task_id),
             )
             self._conn.commit()
+
+    def bind_message(self, user_login: str, message_id: int, task_id: int) -> None:
+        """Привязка конкретного сообщения треда к задаче (thread_id в ответах бывает = id родителя)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO message_task (user_login, message_id, task_id) VALUES (?, ?, ?)",
+                (user_login, message_id, task_id),
+            )
+            self._conn.commit()
+
+    def task_by_message(self, user_login: str, message_id: int) -> Optional[int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT task_id FROM message_task WHERE user_login = ? AND message_id = ?",
+                (user_login, message_id),
+            ).fetchone()
+            if row:
+                return row[0]
+            row = self._conn.execute(
+                "SELECT task_id FROM thread_last_task WHERE user_login = ? AND thread_id = ?",
+                (user_login, message_id),
+            ).fetchone()
+        return row[0] if row else None
 
     def get_binding(self, task_id: int) -> Optional[TaskBinding]:
         with self._lock:

@@ -146,11 +146,13 @@ def build_bot(
             "Переписка по задаче будет дублироваться в тред этой категории."
         )
         if thread_id is not None:
-            await tm.send(
+            appeal_mid = await tm.send(
                 f"🆕 {item.title}\n{message.text}\nЗадача: {link}",
                 login=login,
                 thread_id=thread_id,
             )
+            if appeal_mid is not None:
+                store.bind_message(login, appeal_mid, task_id)
 
     @bot.message_handler(filters=lambda upd: _extract_thread_id(upd) is not None)
     async def thread_reply(message: Message):
@@ -161,8 +163,10 @@ def build_bot(
         login = bot.current_login()
         if not login:
             return
-        task_id = store.task_by_thread(login, thread_id)
+        logger.info("Сообщение в треде: login={} thread_id={}", login, thread_id)
+        task_id = store.task_by_message(login, thread_id)
         if task_id is None:
+            logger.warning("Для треда {} ({}) нет привязанной задачи", thread_id, login)
             return
         ok = await pf.add_comment(task_id, f"[Телемост] {login}:\n{message.text}")
         if ok:
