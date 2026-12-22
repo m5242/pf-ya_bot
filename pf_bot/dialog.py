@@ -28,6 +28,17 @@ ASK_TEXT = "Опишите вашу проблему или запрос одн�
 
 class DialogState(State):
     wait_text = "wait_text"
+    in_session = "in_session"
+
+
+SESSION_KEYBOARD = (
+    Keyboard()
+    .row(
+        Keyboard.button("✅ Завершить обращение", cmd="finish"),
+        Keyboard.button("🆕 Новое обращение", cmd="new"),
+    )
+    .build()
+)
 
 
 def _menu_keyboard(catalog: Catalog):
@@ -151,9 +162,17 @@ def build_bot(
             store.bind_task(task_id, login, thread_id)
         logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
 
+        # Сессия обращения: следующие сообщения уходят комментариями в эту задачу,
+        # пока пользователь не нажмёт «Завершить» или «Новое обращение»
+        st["active_task"] = task_id
+        st["active_thread"] = thread_id
+        set_state(b, login, DialogState.in_session)
+
         await bot.reply(
             f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
-            "Переписка по задаче будет дублироваться в тред этой категории."
+            "Все следующие сообщения будут добавляться в эту задачу, "
+            "пока вы не завершите обращение кнопкой ниже.",
+            SESSION_KEYBOARD,
         )
         if thread_id is not None:
             appeal_mid = await tm.send(
@@ -163,6 +182,57 @@ def build_bot(
             )
             if appeal_mid is not None:
                 store.bind_message(login, appeal_mid, task_id)
+
+    @bot.message_handler(state=DialogState.in_session)
+    async def session_message(message: Message):
+        """Сообщение в рамках активного обращения -> комментарий в задачу."""
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        task_id = st.get("active_task")
+        thread_id = st.get("active_thread")
+        if not task_id:
+            clear_state(b, login)
+            await show_menu(login)
+            return
+        raw_from = message.raw.get("from") or {}
+        display_name = (
+            message.from_user.display_name or raw_from.get("name") or ""
+        ).strip() or login
+        ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
+        if ok:
+            if thread_id:
+                await tm.send(message.text, login=login, thread_id=thread_id)
+            await bot.reply("✏️ Добавлено в задачу.", SESSION_KEYBOARD)
+        else:
+            await bot.reply(
+                "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз.",
+                SESSION_KEYBOARD,
+            )
+
+    @bot.button_handler("finish")
+    async def on_finish(callback: CallbackQuery):
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        task_id = st.pop("active_task", None)
+        st.pop("active_thread", None)
+        clear_state(b, login)
+        text = "Обращение завершено."
+        if task_id:
+            text += f" Задача: {settings.task_url_template.format(task_id=task_id)}"
+        text += "\nЧтобы создать новое обращение — выберите категорию:"
+        await b.reply(text, _menu_keyboard(catalog))
+
+    @bot.button_handler("new")
+    async def on_new(callback: CallbackQuery):
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        st.pop("active_task", None)
+        st.pop("active_thread", None)
+        clear_state(b, login)
+        await b.reply("Новое обращение — выберите категорию:", _menu_keyboard(catalog))
 
     @bot.message_handler(filters=lambda upd: _extract_thread_id(upd) is not None)
     async def thread_reply(message: Message):

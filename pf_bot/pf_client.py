@@ -83,8 +83,12 @@ class PlanfixClient:
         self, method: str, path: str, payload: Optional[Dict[str, Any]] = None
     ) -> Optional[Dict[str, Any]]:
         try:
+            # GET с телом ломает Planfix: он игнорирует fields и возвращает только id
+            kwargs: Dict[str, Any] = {}
+            if method.upper() != "GET":
+                kwargs["json"] = payload or {}
             async with self._session.request(
-                method, f"{self._base}{path}", json=payload or {}
+                method, f"{self._base}{path}", **kwargs
             ) as resp:
                 body = await resp.text()
                 if not (200 <= resp.status < 300):
