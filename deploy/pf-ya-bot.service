@@ -1,0 +1,24 @@
+[Unit]
+Description=PF Telemost support bot (pf-ya_bot)
+Documentation=https://github.com/infars/pf-ya_bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=m5242
+Group=m5242
+WorkingDirectory=/home/m5242/projects/pf-ya_bot
+ExecStart=/home/m5242/projects/pf-ya_bot/.venv/bin/python run_bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+# Hardening (мягкий, чтобы не сломать сеть/DNS-резолв)
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/m5242/projects/pf-ya_bot
+
+[Install]
+WantedBy=default.target

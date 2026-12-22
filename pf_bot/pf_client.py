@@ -1,0 +1,145 @@
+from typing import Any, Dict, List, Optional
+
+import aiohttp
+from loguru import logger
+
+
+class PlanfixClient:
+    """Клиент Planfix REST API (только платные/премиум аккаунты)."""
+
+    def __init__(self, base_url: str, token: str):
+        self._base = base_url.rstrip("/")
+        self._session = aiohttp.ClientSession(
+            headers={"Authorization": f"Bearer {token}"}
+        )
+        self._users_by_email: Dict[str, str] = {}
+        self._users_by_name: Dict[str, str] = {}
+        self._user_first_name: Dict[str, str] = {}
+
+    async def close(self) -> None:
+        await self._session.close()
+
+    async def load_users(self) -> None:
+        """Кэш сотрудников: email/ФИО -> id вида user:N (для определения постановщика)."""
+        offset = 0
+        while True:
+            data = None
+            for attempt in range(3):
+                data = await self._request(
+                    "POST", "/user/list", {"offset": offset, "pageSize": 100, "fields": "id,name,email"}
+                )
+                if data:
+                    break
+                logger.warning("user/list offset={} недоступен, попытка {}", offset, attempt + 1)
+            if not data:
+                break
+            users = data.get("users", [])
+            for u in users:
+                uid = u.get("id")
+                if uid is None:
+                    continue
+                uid = uid if isinstance(uid, str) else f"user:{uid}"
+                name = str(u.get("name") or "").strip()
+                if u.get("email"):
+                    self._users_by_email[str(u["email"]).strip().lower()] = uid
+                if name:
+                    self._users_by_name[name.lower()] = uid
+                    self._user_first_name[uid] = name.split()[0].lower()
+            if len(users) < 100:
+                break
+            offset += 100
+        logger.info("Загружено сотрудников Planfix: {}", len(self._users_by_name))
+
+    def find_user_id(self, *, email: str = "", name: str = "") -> Optional[str]:
+        """Сопоставление сотрудника: точная почта -> точное имя -> префикс почты + имя."""
+        e = email.strip().lower()
+        if e:
+            uid = self._users_by_email.get(e)
+            if uid:
+                return uid
+        n = name.strip().lower()
+        if n:
+            uid = self._users_by_name.get(n)
+            if uid:
+                return uid
+        local = e.split("@", 1)[0] if "@" in e else e
+        if len(local) >= 5:
+            cands = []
+            for em, uid in self._users_by_email.items():
+                em_local = em.split("@", 1)[0]
+                if em_local.startswith(local) or local.startswith(em_local):
+                    if uid not in cands:
+                        cands.append(uid)
+            if len(cands) == 1:
+                return cands[0]
+            first = n.split()[0] if n else ""
+            if first and len(cands) > 1:
+                matched = [uid for uid in cands if self._user_first_name.get(uid) == first]
+                if len(matched) == 1:
+                    return matched[0]
+        return None
+
+    async def _request(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            async with self._session.request(
+                method, f"{self._base}{path}", json=payload or {}
+            ) as resp:
+                body = await resp.text()
+                if not (200 <= resp.status < 300):
+                    logger.error("Planfix {} {}: {} {}", method, path, resp.status, body)
+                    return None
+                import json
+
+                return json.loads(body) if body else {}
+        except Exception as e:
+            logger.exception("Planfix {} {}: {}", method, path, e)
+            return None
+
+    @staticmethod
+    def _users(ids: List[str]) -> List[Dict[str, str]]:
+        return [{"id": i} for i in ids]
+
+    async def create_task(
+        self,
+        *,
+        name: str,
+        description: str,
+        template_id: Optional[int] = None,
+        project_id: Optional[int] = None,
+        process_id: Optional[int] = None,
+        assigner: Optional[str] = None,
+        custom_fields: Optional[List[Dict[str, Any]]] = None,
+        assignees: Optional[List[str]] = None,
+        participants: Optional[List[str]] = None,
+    ) -> Optional[int]:
+        payload: Dict[str, Any] = {"name": name, "description": description}
+        if project_id:
+            payload["project"] = {"id": project_id}
+        if template_id:
+            payload["template"] = {"id": template_id}
+        if process_id:
+            payload["processId"] = process_id
+        if assigner:
+            payload["assigner"] = {"id": assigner}
+        if custom_fields:
+            payload["customFieldData"] = custom_fields
+        if assignees:
+            payload["assignees"] = {"users": self._users(assignees)}
+        if participants:
+            payload["participants"] = {"users": self._users(participants)}
+
+        data = await self._request("POST", "/task/", payload)
+        if not data:
+            return None
+        task_id = data.get("id")
+        if task_id is None and isinstance(data.get("task"), dict):
+            task_id = data["task"].get("id")
+        return task_id if isinstance(task_id, int) else None
+
+    async def add_comment(self, task_id: int, text: str) -> bool:
+        data = await self._request(
+            "POST", f"/task/{task_id}/comments/", {"description": text}
+        )
+        return data is not None

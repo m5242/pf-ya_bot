@@ -1,0 +1,197 @@
+from typing import Optional
+
+from loguru import logger
+from yandex_bot_client import (
+    Bot,
+    CallbackQuery,
+    Keyboard,
+    Message,
+    State,
+    clear_state,
+    set_state,
+)
+
+from .categories import Catalog, Category
+from .pf_client import PlanfixClient
+from .settings import Settings
+from .store import Store
+from .tm_client import TelemostClient
+
+WELCOME = (
+    "Здравствуйте! Это бот техподдержки ГК «Инфарс».\n"
+    "Выберите категорию обращения:"
+)
+
+ASK_TEXT = "Опишите вашу проблему или запрос одним сообщением — по нему будет создана задача."
+
+
+class DialogState(State):
+    wait_text = "wait_text"
+
+
+def _menu_keyboard(catalog: Catalog):
+    kb = Keyboard()
+    for cat in catalog.categories.values():
+        kb.row(Keyboard.button(cat.title, cmd=f"cat_{cat.key}"))
+    return kb.build()
+
+
+def _submenu_keyboard(cat: Category):
+    kb = Keyboard()
+    for item in cat.submenu:
+        kb.row(Keyboard.button(item.title, cmd=f"opt_{cat.key}_{item.key}"))
+    kb.row(Keyboard.button("◀ Назад", cmd="back"))
+    return kb.build()
+
+
+def _extract_thread_id(update: dict) -> Optional[int]:
+    """Достаёт thread_id из сырого обновления, если сообщение написано в треде."""
+    thread_id = update.get("thread_id")
+    if thread_id is None:
+        thread_id = update.get("threadId")
+    return thread_id if isinstance(thread_id, int) else None
+
+
+def build_bot(
+    settings: Settings,
+    catalog: Catalog,
+    store: Store,
+    pf: PlanfixClient,
+    tm: TelemostClient,
+) -> Bot:
+    bot = Bot(settings.yandex_bot_token)
+
+    async def show_menu(login: str) -> None:
+        await bot.send_message(login, WELCOME, _menu_keyboard(catalog))
+
+    async def get_or_create_thread(login: str, cat: Category) -> Optional[int]:
+        """Тред категории в личном чате пользователя (создаётся при первом обращении)."""
+        thread_id = store.get_user_thread(login, cat.key)
+        if thread_id is not None:
+            return thread_id
+        mid = await tm.send(
+            f"🗂 {cat.title}\nВаши обращения по этой категории — в тред под этим сообщением.",
+            login=login,
+        )
+        if mid is not None:
+            store.set_user_thread(login, cat.key, mid)
+            logger.info("Тред «{}» создан для {}", cat.title, login)
+        return mid
+
+    @bot.message_handler("/start")
+    async def start(message: Message):
+        await show_menu(bot.current_login())
+
+    @bot.button_handler("back")
+    async def on_back(callback: CallbackQuery):
+        clear_state(bot, bot.current_login())
+        await show_menu(bot.current_login())
+
+    for cat in catalog.categories.values():
+        _register_category_submenu(bot, catalog, cat)
+
+    @bot.message_handler(state=DialogState.wait_text)
+    async def appeal_text(message: Message):
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        cat = catalog.categories.get(st.get("category", ""))
+        item = catalog.find_item(st.get("category", ""), st.get("option", -1))
+        if cat is None or item is None:
+            clear_state(b, login)
+            await show_menu(login)
+            return
+
+        raw_from = message.raw.get("from") or {}
+        display_name = (
+            message.from_user.display_name or raw_from.get("name") or ""
+        ).strip() or login
+
+        # Постановщик — сотрудник, написавший в бота: ищем в Planfix по почте, затем по ФИО
+        assigner = pf.find_user_id(email=login, name=display_name)
+        if assigner is None:
+            assigner = catalog.assigner
+            logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)
+
+        short_text = message.text.splitlines()[0].strip()
+        if len(short_text) > 100:
+            short_text = short_text[:100].rstrip() + "…"
+
+        task_id = await pf.create_task(
+            name=f"{short_text}. {display_name}",
+            description=message.text,
+            template_id=catalog.template_id,
+            assigner=assigner,
+            custom_fields=[
+                {"field": {"id": catalog.title_field_id}, "value": short_text},
+                {"field": {"id": catalog.problem_field_id}, "value": str(item.key)},
+            ],
+        )
+        if task_id is None:
+            await bot.reply(
+                "Не удалось создать задачу в Planfix. Попробуйте отправить текст ещё раз "
+                "или обратитесь к администратору бота."
+            )
+            return
+
+        clear_state(b, login)
+        link = settings.task_url_template.format(task_id=task_id)
+        thread_id = await get_or_create_thread(login, cat)
+        if thread_id is not None:
+            store.bind_task(task_id, login, thread_id)
+        logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
+
+        await bot.reply(
+            f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
+            "Переписка по задаче будет дублироваться в тред этой категории."
+        )
+        if thread_id is not None:
+            await tm.send(
+                f"🆕 {item.title}\n{message.text}\nЗадача: {link}",
+                login=login,
+                thread_id=thread_id,
+            )
+
+    @bot.message_handler(filters=lambda upd: _extract_thread_id(upd) is not None)
+    async def thread_reply(message: Message):
+        """Ответ сотрудника в треде -> комментарий в последнюю задачу этого треда."""
+        thread_id = _extract_thread_id(message.raw)
+        if thread_id is None:
+            return
+        login = bot.current_login()
+        if not login:
+            return
+        task_id = store.task_by_thread(login, thread_id)
+        if task_id is None:
+            return
+        ok = await pf.add_comment(task_id, f"[Телемост] {login}:\n{message.text}")
+        if ok:
+            logger.info("Комментарий из треда {} добавлен в задачу {}", thread_id, task_id)
+        else:
+            await tm.send("⚠️ Не удалось добавить комментарий в Planfix.", login=login)
+
+    @bot.message_handler()
+    async def anything_else(message: Message):
+        await show_menu(bot.current_login())
+
+    return bot
+
+
+def _register_category_submenu(bot: Bot, catalog: Catalog, cat: Category) -> None:
+    @bot.button_handler(f"cat_{cat.key}")
+    async def on_category(callback: CallbackQuery):
+        b = Bot.current()
+        await b.reply(f"{cat.title} — уточните:", _submenu_keyboard(cat))
+
+    for item in cat.submenu:
+
+        @bot.button_handler(f"opt_{cat.key}_{item.key}")
+        async def on_option(callback: CallbackQuery, cat_key=cat.key, item_key=item.key):
+            b = Bot.current()
+            login = b.current_login()
+            st = b.state(login)
+            st["category"] = cat_key
+            st["option"] = item_key
+            set_state(b, login, DialogState.wait_text)
+            title = catalog.find_item(cat_key, item_key).title
+            await b.reply(f"Выбрано: {title}.\n{ASK_TEXT}")

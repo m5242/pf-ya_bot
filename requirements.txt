@@ -1,0 +1,4 @@
+yandex-bot-client==0.1.1
+aiohttp>=3.9
+loguru>=0.7
+python-dotenv>=1.0

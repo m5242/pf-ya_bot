@@ -1,0 +1,97 @@
+import sqlite3
+import threading
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass
+class TaskBinding:
+    task_id: int
+    user_login: str
+    thread_id: int  # id сообщения-заголовка треда в личном чате пользователя
+
+
+class Store:
+    """SQLite: связи задач Planfix с тредами Телемоста.
+
+    Треды персональные: у каждого пользователя в личном чате с ботом
+    по треду на категорию.
+    """
+
+    def __init__(self, path: str):
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS user_thread (
+                user_login  TEXT NOT NULL,
+                cat_key     TEXT NOT NULL,
+                thread_id   INTEGER NOT NULL,
+                created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_login, cat_key)
+            );
+            CREATE TABLE IF NOT EXISTS task_binding (
+                task_id     INTEGER PRIMARY KEY,
+                user_login  TEXT NOT NULL,
+                thread_id   INTEGER NOT NULL,
+                created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS thread_last_task (
+                user_login TEXT NOT NULL,
+                thread_id  INTEGER NOT NULL,
+                task_id    INTEGER NOT NULL,
+                PRIMARY KEY (user_login, thread_id)
+            );
+            """
+        )
+        self._conn.commit()
+
+    # --- треды пользователей ---
+
+    def get_user_thread(self, user_login: str, cat_key: str) -> Optional[int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT thread_id FROM user_thread WHERE user_login = ? AND cat_key = ?",
+                (user_login, cat_key),
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_user_thread(self, user_login: str, cat_key: str, thread_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO user_thread (user_login, cat_key, thread_id) VALUES (?, ?, ?)",
+                (user_login, cat_key, thread_id),
+            )
+            self._conn.commit()
+
+    # --- задачи ---
+
+    def bind_task(self, task_id: int, user_login: str, thread_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO task_binding (task_id, user_login, thread_id) VALUES (?, ?, ?)",
+                (task_id, user_login, thread_id),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO thread_last_task (user_login, thread_id, task_id) VALUES (?, ?, ?)",
+                (user_login, thread_id, task_id),
+            )
+            self._conn.commit()
+
+    def get_binding(self, task_id: int) -> Optional[TaskBinding]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT task_id, user_login, thread_id FROM task_binding WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return TaskBinding(task_id=row[0], user_login=row[1], thread_id=row[2])
+
+    def task_by_thread(self, user_login: str, thread_id: int) -> Optional[int]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT task_id FROM thread_last_task WHERE user_login = ? AND thread_id = ?",
+                (user_login, thread_id),
+            ).fetchone()
+        return row[0] if row else None
