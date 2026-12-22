@@ -7,6 +7,7 @@ from pf_bot.categories import load_catalog
 from pf_bot.dialog import build_bot
 from pf_bot.pf_client import PlanfixClient
 from pf_bot.pf_webhook import create_app
+from pf_bot.poller import PlanfixPoller
 from pf_bot.settings import load_settings
 from pf_bot.store import Store
 from pf_bot.tm_client import TelemostClient
@@ -20,6 +21,7 @@ async def main() -> None:
     await pf.load_users()
     tm = TelemostClient(settings.yandex_bot_token)
     bot = build_bot(settings, catalog, store, pf, tm)
+    poller = PlanfixPoller(store, pf, tm)
 
     app = create_app(store, tm)
     runner = web.AppRunner(app)
@@ -28,9 +30,12 @@ async def main() -> None:
     await site.start()
     logger.info("Webhook-приёмник Planfix: http://{}:{}/pf/event", settings.web_host, settings.web_port)
 
+    poller_task = asyncio.create_task(poller.run())
     try:
         await bot.run()
     finally:
+        poller.stop()
+        await poller_task
         await runner.cleanup()
         await pf.close()
         await tm.close()

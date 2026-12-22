@@ -1,4 +1,5 @@
 from typing import Optional
+import json
 
 from loguru import logger
 from yandex_bot_client import (
@@ -64,6 +65,13 @@ def build_bot(
     async def show_menu(login: str) -> None:
         await bot.send_message(login, WELCOME, _menu_keyboard(catalog))
 
+    def _log_update(update: dict) -> bool:
+        logger.info("UPDATE: {}", json.dumps(update, ensure_ascii=False)[:600])
+        return False
+
+    # Диагностика: логируем все входящие текстовые обновления, не перехватывая их
+    bot.message_handler(filters=_log_update)(lambda message: False)
+
     async def get_or_create_thread(login: str, cat: Category) -> Optional[int]:
         """Тред категории в личном чате пользователя (создаётся при первом обращении)."""
         thread_id = store.get_user_thread(login, cat.key)
@@ -108,7 +116,9 @@ def build_bot(
         ).strip() or login
 
         # Постановщик — сотрудник, написавший в бота: ищем в Planfix по почте, затем по ФИО
-        assigner = pf.find_user_id(email=login, name=display_name)
+        assigner = catalog.assigner_overrides.get(login.lower())
+        if assigner is None:
+            assigner = pf.find_user_id(email=login, name=display_name)
         if assigner is None:
             assigner = catalog.assigner
             logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)

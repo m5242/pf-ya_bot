@@ -143,3 +143,25 @@ class PlanfixClient:
             "POST", f"/task/{task_id}/comments/", {"description": text}
         )
         return data is not None
+
+    async def list_comments(self, task_id: int) -> Optional[List[Dict[str, Any]]]:
+        data = await self._request("POST", f"/task/{task_id}/comments/list", {
+            "offset": 0,
+            "pageSize": 50,
+            "fields": "id,description,owner,dateTime",
+            "typeList": "Comments",
+            "resultOrder": [{"field": "dateTime", "direction": "Desc"}, {"field": "id", "direction": "Desc"}],
+        })
+        if not data:
+            return None
+        return data.get("comments", [])
+
+    async def get_task_status(self, task_id: int) -> Optional[str]:
+        data = await self._request("GET", f"/task/{task_id}?fields=status")
+        if not data:
+            return None
+        t = data.get("task", data)
+        status = t.get("status")
+        if isinstance(status, dict):
+            return status.get("name") or str(status.get("id"))
+        return status if isinstance(status, str) else None

@@ -165,5 +165,8 @@
       ]
     }
   },
-  "assigner": "user:16"
+  "assigner": "user:16",
+  "assigner_overrides": {
+    "infars@infars.ru": "user:16"
+  }
 }

@@ -21,7 +21,8 @@ class Catalog:
     template_id: int  # шаблон «Заявка на поддержку сотрудников ГК»
     problem_field_id: int  # «Категория проблемы»
     title_field_id: int  # «Название проблемы»
-    assigner: str  # постановщик всех задач (сотрудник PlanFix System)
+    assigner: str  # постановщик по умолчанию (служебный)
+    assigner_overrides: Dict[str, str]  # логин Телемоста (lower) -> id постановщика
     categories: Dict[str, Category]
 
     def find_item(self, cat_key: str, item_key: int) -> SubmenuItem | None:
@@ -49,5 +50,6 @@ def load_catalog(path: str) -> Catalog:
         problem_field_id=int(raw.get("problem_field_id", 22218)),
         title_field_id=int(raw.get("title_field_id", 25958)),
         assigner=str(raw.get("assigner", "user:16")),
+        assigner_overrides={k.lower(): v for k, v in (raw.get("assigner_overrides") or {}).items()},
         categories=cats,
     )

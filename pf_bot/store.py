@@ -48,6 +48,15 @@ class Store:
                 task_id    INTEGER NOT NULL,
                 PRIMARY KEY (user_login, message_id)
             );
+            CREATE TABLE IF NOT EXISTS seen_comment (
+                task_id    INTEGER NOT NULL,
+                comment_id INTEGER NOT NULL,
+                PRIMARY KEY (task_id, comment_id)
+            );
+            CREATE TABLE IF NOT EXISTS task_status (
+                task_id INTEGER PRIMARY KEY,
+                status  TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -106,6 +115,44 @@ class Store:
                 (user_login, message_id),
             ).fetchone()
         return row[0] if row else None
+
+    def all_bindings(self) -> List[TaskBinding]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_id, user_login, thread_id FROM task_binding"
+            ).fetchall()
+        return [TaskBinding(task_id=r[0], user_login=r[1], thread_id=r[2]) for r in rows]
+
+    def get_task_status(self, task_id: int) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM task_status WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def set_task_status(self, task_id: int, status: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO task_status (task_id, status) VALUES (?, ?)",
+                (task_id, status),
+            )
+            self._conn.commit()
+
+    def is_comment_seen(self, task_id: int, comment_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM seen_comment WHERE task_id = ? AND comment_id = ?",
+                (task_id, comment_id),
+            ).fetchone()
+        return row is not None
+
+    def mark_comment_seen(self, task_id: int, comment_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO seen_comment (task_id, comment_id) VALUES (?, ?)",
+                (task_id, comment_id),
+            )
+            self._conn.commit()
 
     def get_binding(self, task_id: int) -> Optional[TaskBinding]:
         with self._lock:
