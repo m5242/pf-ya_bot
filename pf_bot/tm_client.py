@@ -62,3 +62,23 @@ class TelemostClient:
 
     async def post_to_thread(self, chat_id: str, thread_id: int, text: str) -> Optional[int]:
         return await self.send(text, chat_id=chat_id, thread_id=thread_id)
+
+    async def create_chat(self, name: str, description: str, logins: List[str]) -> Optional[str]:
+        """Создаёт групповой чат с участниками; бот становится администратором."""
+        payload: Dict[str, Any] = {
+            "name": name[:200],
+            "description": description[:500],
+            "members": [{"login": l} for l in logins],
+        }
+        try:
+            async with self._session.post(f"{BASE_URL}/chats/create/", json=payload) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    logger.error("Telemost create_chat {}: {}", resp.status, body)
+                    return None
+                data = await resp.json(content_type=None)
+                cid = data.get("chat_id")
+                return cid if isinstance(cid, str) else None
+        except Exception as e:
+            logger.exception("Telemost create_chat: {}", e)
+            return None

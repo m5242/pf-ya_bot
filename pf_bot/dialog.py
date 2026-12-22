@@ -36,6 +36,7 @@ SESSION_KEYBOARD = (
     .row(
         Keyboard.button("✅ Завершить обращение", cmd="finish"),
         Keyboard.button("🆕 Новое обращение", cmd="new"),
+        Keyboard.button("📋 Мои обращения", cmd="mylist"),
     )
     .build()
 )
@@ -62,6 +63,12 @@ def _extract_thread_id(update: dict) -> Optional[int]:
     if thread_id is None:
         thread_id = update.get("threadId")
     return thread_id if isinstance(thread_id, int) else None
+
+
+def _extract_chat_id(update: dict) -> Optional[str]:
+    chat = update.get("chat") if isinstance(update.get("chat"), dict) else {}
+    cid = chat.get("id") or update.get("chat_id")
+    return cid if isinstance(cid, str) else None
 
 
 def build_bot(
@@ -108,6 +115,32 @@ def build_bot(
 
     for cat in catalog.categories.values():
         _register_category_submenu(bot, catalog, cat)
+
+    def _appeal_chat_filter(update: dict) -> bool:
+        """Сообщения из чатов обращений (групповых чатов бота)."""
+        chat = update.get("chat") if isinstance(update.get("chat"), dict) else {}
+        if chat.get("type") != "group":
+            return False
+        cid = _extract_chat_id(update)
+        return cid is not None and store.task_by_chat(cid) is not None
+
+    @bot.message_handler(filters=_appeal_chat_filter)
+    async def appeal_chat_message(message: Message):
+        """Сообщение в чате обращения -> комментарий в соответствующую задачу."""
+        chat_id = _extract_chat_id(message.raw)
+        login = bot.current_login()
+        if not chat_id or not login:
+            return
+        task_id = store.task_by_chat(chat_id)
+        if task_id is None:
+            return
+        raw_from = message.raw.get("from") or {}
+        display_name = (
+            message.from_user.display_name or raw_from.get("name") or ""
+        ).strip() or login
+        ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
+        if not ok:
+            await tm.send("⚠️ Не удалось добавить комментарий в Planfix.", chat_id=chat_id)
 
     @bot.message_handler(state=DialogState.wait_text)
     async def appeal_text(message: Message):
@@ -159,8 +192,32 @@ def build_bot(
         link = settings.task_url_template.format(task_id=task_id)
         thread_id = await get_or_create_thread(login, cat)
         if thread_id is not None:
-            store.bind_task(task_id, login, thread_id)
+            store.bind_task(task_id, login, thread_id, title=short_text)
         logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
+
+        # Отдельный чат на обращение — там вся переписка по этой заявке
+        chat_name = f"Заявка №{task_id}: {item.title}"
+        chat_id = await tm.create_chat(chat_name, link, [login])
+        if chat_id:
+            store.bind_chat(chat_id, login, task_id)
+            store.set_binding_chat(task_id, chat_id)
+            await tm.send(
+                f"🆕 Обращение от {display_name}\nКатегория: {item.title}\n"
+                f"Задача: {link}\nПишите здесь всё по этой заявке.",
+                chat_id=chat_id,
+            )
+            logger.info("Чат обращения {} создан для задачи {}", chat_id, task_id)
+        else:
+            logger.error("Не удалось создать чат обращения для задачи {}", task_id)
+
+        # Сидим комментарии/статус сразу, чтобы поллер не проглатывал первые ответы из PF
+        comments = await pf.list_comments(task_id)
+        for c in comments or []:
+            if c.get("id") is not None:
+                store.mark_comment_seen(task_id, c["id"])
+        status = await pf.get_task_status(task_id)
+        if status:
+            store.set_task_status(task_id, status)
 
         # Сессия обращения: следующие сообщения уходят комментариями в эту задачу,
         # пока пользователь не нажмёт «Завершить» или «Новое обращение»
@@ -168,10 +225,14 @@ def build_bot(
         st["active_thread"] = thread_id
         set_state(b, login, DialogState.in_session)
 
+        chat_note = (
+            f"Диалог по заявке ведём в отдельном чате «{chat_name}».\n"
+            if chat_id
+            else "Не удалось создать отдельный чат — переписка будет здесь.\n"
+        )
         await bot.reply(
             f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
-            "Все следующие сообщения будут добавляться в эту задачу, "
-            "пока вы не завершите обращение кнопкой ниже.",
+            + chat_note,
             SESSION_KEYBOARD,
         )
         if thread_id is not None:
@@ -201,7 +262,10 @@ def build_bot(
         ).strip() or login
         ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
         if ok:
-            if thread_id:
+            binding = store.get_binding(task_id)
+            if binding and binding.chat_id:
+                await tm.send(f"{display_name}: {message.text}", chat_id=binding.chat_id)
+            elif thread_id:
                 await tm.send(message.text, login=login, thread_id=thread_id)
             await bot.reply("✏️ Добавлено в задачу.", SESSION_KEYBOARD)
         else:
@@ -209,6 +273,55 @@ def build_bot(
                 "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз.",
                 SESSION_KEYBOARD,
             )
+
+    @bot.button_handler("mylist")
+    async def on_mylist(callback: CallbackQuery):
+        b = Bot.current()
+        login = b.current_login()
+        bindings = store.bindings_by_login(login)
+        if not bindings:
+            await b.reply("У вас пока нет обращений.", SESSION_KEYBOARD)
+            return
+        kb = Keyboard()
+        for bind in bindings:
+            title = bind.title or f"Задача №{bind.task_id}"
+            label = f"№{bind.task_id} {title}"[:80]
+            kb.row(Keyboard.button(label, cmd=f"appeal_{bind.task_id}"))
+        kb.row(Keyboard.button("◀ Назад", cmd="backsess"))
+        await b.reply("Ваши обращения (последние 20) — нажмите, чтобы продолжить переписку:", kb.build())
+
+    @bot.button_handler("backsess")
+    async def on_backsess(callback: CallbackQuery):
+        b = Bot.current()
+        await b.reply("Текущее обращение:", SESSION_KEYBOARD)
+
+    @bot.callback_handler
+    async def on_appeal_pick(callback: CallbackQuery):
+        payload = callback.payload or {}
+        cmd = payload.get("cmd", "")
+        if not isinstance(cmd, str) or not cmd.startswith("/appeal_"):
+            return False
+        b = Bot.current()
+        login = b.current_login()
+        try:
+            task_id = int(cmd.removeprefix("/appeal_"))
+        except ValueError:
+            return False
+        binding = store.get_binding(task_id)
+        if binding is None or binding.user_login != login:
+            await b.reply("Это обращение не найдено среди ваших.", SESSION_KEYBOARD)
+            return True
+        st = b.state(login)
+        st["active_task"] = task_id
+        st["active_thread"] = binding.thread_id
+        set_state(b, login, DialogState.in_session)
+        link = settings.task_url_template.format(task_id=task_id)
+        await b.reply(
+            f"Продолжаем обращение №{task_id}: {link}\n"
+            "Сообщения ниже будут добавляться в эту задачу.",
+            SESSION_KEYBOARD,
+        )
+        return True
 
     @bot.button_handler("finish")
     async def on_finish(callback: CallbackQuery):
