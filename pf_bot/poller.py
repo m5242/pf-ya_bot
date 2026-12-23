@@ -1,6 +1,7 @@
 import asyncio
 import html
 import re
+import time
 from typing import Optional
 
 from loguru import logger
@@ -11,6 +12,8 @@ from .tm_client import TelemostClient
 
 TAG_RE = re.compile(r"<[^>]+>")
 TELEmost_PREFIX = "[Телемост]"
+# через сколько после комментария по завершённому обращению оно закроется снова
+REOPEN_SECONDS = 3 * 86400
 
 
 def _strip_html(text: str) -> str:
@@ -48,6 +51,11 @@ class PlanfixPoller:
         self._running = False
 
     async def _cycle(self) -> None:
+        # авто-закрытие обращений, открытых комментарием по завершённой задаче
+        for binding in self._store.bindings_pending_close():
+            self._store.set_binding_closed(binding.task_id, int(time.time()))
+            self._store.set_binding_reopen(binding.task_id, None)
+            await self._post(binding, "🔒 Обращение автоматически завершено (3 суток после последнего комментария).")
         for binding in self._store.all_bindings():
             await self._sync_task(binding)
 
@@ -72,17 +80,46 @@ class PlanfixPoller:
                 if not first:
                     new_comments.append(c)
 
+        reopened = False
         for c in new_comments:
             text = _strip_html(c.get("description") or "")
             if not text or text.startswith(TELEmost_PREFIX):
                 continue  # свои комментарии из Телемоста не дублируем обратно
             author = (c.get("owner") or {}).get("name") or "Planfix"
+            # комментарий по завершённому обращению открывает его снова на 3 суток
+            if binding.closed_at is not None and not reopened:
+                reopened = True
+                binding.closed_at = None
+                binding.reopen_until = int(time.time()) + REOPEN_SECONDS
+                self._store.set_binding_closed(task_id, None)
+                self._store.set_binding_reopen(task_id, binding.reopen_until)
+                await self._post(
+                    binding,
+                    "💬 Новый комментарий по завершённому обращению — оно открыто снова, "
+                    "автоматически завершится через 3 суток.",
+                )
             await self._post(binding, f"💬 {author}:\n{text}")
 
-        status = await self._pf.get_task_status(task_id)
-        if status is None:
+        info = await self._pf.get_task_status_info(task_id)
+        if info is None:
             return
         prev = self._store.get_task_status(task_id)
-        self._store.set_task_status(task_id, status)
-        if prev is not None and prev != status:
-            await self._post(binding, f"📋 Статус задачи: {status}")
+        self._store.set_task_status(task_id, info["name"])
+        if prev is not None and prev != info["name"]:
+            await self._post(binding, f"📋 Статус задачи: {info['name']}")
+
+        if not info["is_active"] and binding.closed_at is None and binding.reopen_until is None:
+            # задача завершена/отклонена в Planfix — обращение закрывается
+            binding.closed_at = int(time.time())
+            self._store.set_binding_closed(task_id, binding.closed_at)
+            await self._post(
+                binding,
+                f"✅ Обращение завершено (статус в Planfix: {info['name']}).",
+            )
+        elif info["is_active"] and binding.closed_at is not None:
+            # задачу вернули в работу — обращение снова открыто
+            binding.closed_at = None
+            binding.reopen_until = None
+            self._store.set_binding_closed(task_id, None)
+            self._store.set_binding_reopen(task_id, None)
+            await self._post(binding, "🔄 Задача снова в работе — обращение открыто.")

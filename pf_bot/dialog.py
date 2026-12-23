@@ -29,15 +29,14 @@ ASK_TEXT = "Опишите вашу проблему или запрос одн�
 class DialogState(State):
     wait_text = "wait_text"
     in_session = "in_session"
+    choose_task = "choose_task"
 
 
 SESSION_KEYBOARD = (
     Keyboard()
-    .row(
-        Keyboard.button("✅ Завершить обращение", cmd="finish"),
-        Keyboard.button("🆕 Новое обращение", cmd="new"),
-        Keyboard.button("📋 Мои обращения", cmd="mylist"),
-    )
+    .row(Keyboard.button("✅ Завершить обращение", cmd="finish"))
+    .row(Keyboard.button("🆕 Новое обращение", cmd="new"))
+    .row(Keyboard.button("📋 Мои обращения", cmd="mylist"))
     .build()
 )
 
@@ -54,6 +53,19 @@ def _submenu_keyboard(cat: Category):
     for item in cat.submenu:
         kb.row(Keyboard.button(item.title, cmd=f"opt_{cat.key}_{item.key}"))
     kb.row(Keyboard.button("◀ Назад", cmd="back"))
+    return kb.build()
+
+
+def _choose_keyboard(bindings) -> list:
+    """Кнопки открытых обращений — куда добавить присланное сообщение."""
+    kb = Keyboard()
+    for b in bindings:
+        label = f"№{b.task_id} {b.title or ''}".strip()[:80]
+        kb.row(Keyboard.button(label, cmd=f"pick_{b.task_id}"))
+    kb.row(
+        Keyboard.button("🆕 Новое обращение", cmd="new"),
+        Keyboard.button("✖ Не добавлять", cmd="discard"),
+    )
     return kb.build()
 
 
@@ -223,8 +235,8 @@ def build_bot(
         if status:
             store.set_task_status(task_id, status)
 
-        # Сессия обращения: следующие сообщения уходят комментариями в эту задачу,
-        # пока пользователь не нажмёт «Завершить» или «Новое обращение»
+        # Сессия обращения: следующие сообщения бот уточняет, в какую заявку
+        # добавить (или отправляет сразу, если обращение выбрано явно)
         st["active_task"] = task_id
         st["active_thread"] = thread_id
         set_state(b, login, DialogState.in_session)
@@ -234,11 +246,8 @@ def build_bot(
             if chat_id
             else "Не удалось создать отдельный чат — переписка будет здесь.\n"
         )
-        await bot.reply(
-            f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
-            + chat_note,
-            SESSION_KEYBOARD,
-        )
+        # Сообщение в тред (ретроспектива категории) — до подтверждения,
+        # чтобы клавиатура сессии осталась на последнем сообщении бота
         if thread_id is not None:
             appeal_mid = await tm.send(
                 f"🆕 {item.title}\n{message.text}\nЗадача: {link}",
@@ -248,35 +257,135 @@ def build_bot(
             if appeal_mid is not None:
                 store.bind_message(login, appeal_mid, task_id)
 
+        # Подтверждение — последнее сообщение, сразу с кнопками сессии
+        await bot.reply(
+            f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
+            + chat_note,
+            SESSION_KEYBOARD,
+        )
+
     @bot.message_handler(state=DialogState.in_session)
     async def session_message(message: Message):
-        """Сообщение в рамках активного обращения -> комментарий в задачу."""
+        """Сообщение в личке бота.
+
+        Если обращение выбрано явно (через «Мои обращения») — добавляем сразу;
+        иначе спрашиваем, в какое обращение добавить.
+        """
         b = Bot.current()
         login = b.current_login()
         st = b.state(login)
-        task_id = st.get("active_task")
-        thread_id = st.get("active_thread")
-        if not task_id:
+        if st.get("direct") and st.get("active_task") and message.text:
+            task_id = st["active_task"]
+            thread_id = st.get("active_thread")
+            raw_from = message.raw.get("from") or {}
+            display_name = (
+                message.from_user.display_name or raw_from.get("name") or ""
+            ).strip() or login
+            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
+            if ok:
+                binding = store.get_binding(task_id)
+                if binding and binding.chat_id:
+                    await tm.send(f"{display_name}: {message.text}", chat_id=binding.chat_id)
+                elif thread_id:
+                    await tm.send(message.text, login=login, thread_id=thread_id)
+                await b.reply("✏️ Добавлено в задачу.", SESSION_KEYBOARD)
+            else:
+                await b.reply(
+                    "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз.",
+                    SESSION_KEYBOARD,
+                )
+            return
+        if not message.text:
+            await b.reply("Напишите текстом — добавлю в выбранное обращение.", SESSION_KEYBOARD)
+            return
+        st["pending_text"] = message.text
+        raw_from = message.raw.get("from") or {}
+        st["pending_from"] = (
+            message.from_user.display_name or raw_from.get("name") or ""
+        ).strip() or login
+        set_state(b, login, DialogState.choose_task)
+        bindings = store.open_bindings_by_login(login)
+        if not bindings:
+            st.pop("pending_text", None)
             clear_state(b, login)
             await show_menu(login)
             return
-        raw_from = message.raw.get("from") or {}
-        display_name = (
-            message.from_user.display_name or raw_from.get("name") or ""
-        ).strip() or login
-        ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
-        if ok:
-            binding = store.get_binding(task_id)
-            if binding and binding.chat_id:
-                await tm.send(f"{display_name}: {message.text}", chat_id=binding.chat_id)
-            elif thread_id:
-                await tm.send(message.text, login=login, thread_id=thread_id)
-            await bot.reply("✏️ Добавлено в задачу.", SESSION_KEYBOARD)
-        else:
-            await bot.reply(
-                "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз.",
-                SESSION_KEYBOARD,
-            )
+        await b.reply(
+            "В какое обращение добавить это сообщение?",
+            _choose_keyboard(bindings),
+        )
+
+    @bot.message_handler(state=DialogState.choose_task)
+    async def choose_task_text(message: Message):
+        """Пользователь прислал ещё сообщение, не выбрав обращение — обновляем текст."""
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        if message.text:
+            st["pending_text"] = message.text
+            raw_from = message.raw.get("from") or {}
+            st["pending_from"] = (
+                message.from_user.display_name or raw_from.get("name") or ""
+            ).strip() or login
+        bindings = store.open_bindings_by_login(login)
+        if not bindings:
+            st.pop("pending_text", None)
+            clear_state(b, login)
+            await show_menu(login)
+            return
+        await b.reply("В какое обращение добавить сообщение?", _choose_keyboard(bindings))
+
+    @bot.callback_handler
+    async def on_pick_task(callback: CallbackQuery):
+        payload = callback.payload or {}
+        cmd = payload.get("cmd", "")
+        if not isinstance(cmd, str) or not cmd.startswith("/pick_"):
+            return False
+        b = Bot.current()
+        login = b.current_login()
+        try:
+            task_id = int(cmd.removeprefix("/pick_"))
+        except ValueError:
+            return False
+        binding = store.get_binding(task_id)
+        if binding is None or binding.user_login != login:
+            await b.reply("Это обращение не найдено среди ваших.", SESSION_KEYBOARD)
+            return True
+        st = b.state(login)
+        text = st.pop("pending_text", None)
+        display_name = st.pop("pending_from", None) or login
+        if text:
+            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{text}")
+            if not ok:
+                st["pending_text"] = text
+                st["pending_from"] = display_name
+                await b.reply(
+                    "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз "
+                    "(сообщение сохранено).",
+                    _choose_keyboard([binding]),
+                )
+                return True
+            if binding.chat_id:
+                await tm.send(f"{display_name}: {text}", chat_id=binding.chat_id)
+        st["active_task"] = task_id
+        st["active_thread"] = binding.thread_id
+        set_state(b, login, DialogState.in_session)
+        link = settings.task_url_template.format(task_id=task_id)
+        await b.reply(
+            f"✅ Добавлено в обращение №{task_id}: {link}",
+            SESSION_KEYBOARD,
+        )
+        return True
+
+    @bot.button_handler("discard")
+    async def on_discard(callback: CallbackQuery):
+        b = Bot.current()
+        login = b.current_login()
+        st = b.state(login)
+        st.pop("pending_text", None)
+        st.pop("pending_from", None)
+        clear_state(b, login)
+        await b.reply("Сообщение не добавлено.", SESSION_KEYBOARD)
 
     @bot.button_handler("mylist")
     async def on_mylist(callback: CallbackQuery):
@@ -318,6 +427,7 @@ def build_bot(
         st = b.state(login)
         st["active_task"] = task_id
         st["active_thread"] = binding.thread_id
+        st["direct"] = True  # обращение выбрано явно — добавляем сообщения без вопроса
         set_state(b, login, DialogState.in_session)
         link = settings.task_url_template.format(task_id=task_id)
         await b.reply(
@@ -334,6 +444,9 @@ def build_bot(
         st = b.state(login)
         task_id = st.pop("active_task", None)
         st.pop("active_thread", None)
+        st.pop("direct", None)
+        st.pop("pending_text", None)
+        st.pop("pending_from", None)
         clear_state(b, login)
         text = "Обращение завершено."
         if task_id:
@@ -348,6 +461,9 @@ def build_bot(
         st = b.state(login)
         st.pop("active_task", None)
         st.pop("active_thread", None)
+        st.pop("direct", None)
+        st.pop("pending_text", None)
+        st.pop("pending_from", None)
         clear_state(b, login)
         await b.reply("Новое обращение — выберите категорию:", _menu_keyboard(catalog))
 
@@ -373,7 +489,25 @@ def build_bot(
 
     @bot.message_handler()
     async def anything_else(message: Message):
-        await show_menu(bot.current_login())
+        """Любое другое сообщение в личке: если есть открытые обращения — спрашиваем,
+        куда добавить; иначе показываем меню категорий."""
+        b = Bot.current()
+        login = b.current_login()
+        bindings = store.open_bindings_by_login(login)
+        if message.text and bindings:
+            st = b.state(login)
+            st["pending_text"] = message.text
+            raw_from = message.raw.get("from") or {}
+            st["pending_from"] = (
+                message.from_user.display_name or raw_from.get("name") or ""
+            ).strip() or login
+            set_state(b, login, DialogState.choose_task)
+            await b.reply(
+                "В какое обращение добавить это сообщение?",
+                _choose_keyboard(bindings),
+            )
+            return
+        await show_menu(login)
 
     return bot
 
