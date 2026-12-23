@@ -1,3 +1,5 @@
+import asyncio
+import time
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -15,13 +17,30 @@ class PlanfixClient:
         self._users_by_email: Dict[str, str] = {}
         self._users_by_name: Dict[str, str] = {}
         self._user_first_name: Dict[str, str] = {}
+        self._users_loaded_at: float = 0.0
+
+    @property
+    def users_loaded(self) -> bool:
+        return bool(self._users_by_email)
+
+    @property
+    def users_cache_age(self) -> float:
+        return time.monotonic() - self._users_loaded_at if self._users_loaded_at else float("inf")
 
     async def close(self) -> None:
         await self._session.close()
 
-    async def load_users(self) -> None:
-        """Кэш сотрудников: email/ФИО -> id вида user:N (для определения постановщика)."""
+    async def _load_users_once(self) -> bool:
+        """Один полный проход загрузки кэша.
+
+        Возвращает True только если пагинация прошла до конца и список непустой —
+        неполный кэш не коммитим, иначе часть сотрудников не сможет стать постановщиком.
+        """
+        by_email: Dict[str, str] = {}
+        by_name: Dict[str, str] = {}
+        first_name: Dict[str, str] = {}
         offset = 0
+        complete = False
         while True:
             data = None
             for attempt in range(3):
@@ -31,6 +50,7 @@ class PlanfixClient:
                 if data:
                     break
                 logger.warning("user/list offset={} недоступен, попытка {}", offset, attempt + 1)
+                await asyncio.sleep(2)
             if not data:
                 break
             users = data.get("users", [])
@@ -41,14 +61,44 @@ class PlanfixClient:
                 uid = uid if isinstance(uid, str) else f"user:{uid}"
                 name = str(u.get("name") or "").strip()
                 if u.get("email"):
-                    self._users_by_email[str(u["email"]).strip().lower()] = uid
+                    by_email[str(u["email"]).strip().lower()] = uid
                 if name:
-                    self._users_by_name[name.lower()] = uid
-                    self._user_first_name[uid] = name.split()[0].lower()
+                    by_name[name.lower()] = uid
+                    first_name[uid] = name.split()[0].lower()
             if len(users) < 100:
+                complete = True
                 break
             offset += 100
+        if not complete or not by_email:
+            return False
+        self._users_by_email = by_email
+        self._users_by_name = by_name
+        self._user_first_name = first_name
+        self._users_loaded_at = time.monotonic()
         logger.info("Загружено сотрудников Planfix: {}", len(self._users_by_name))
+        return True
+
+    async def load_users(self) -> None:
+        """Кэш сотрудников: email/ФИО -> id вида user:N (для определения постановщика).
+
+        При неудаче повторяет загрузку с паузой — пустой кэш означал бы, что
+        все задачи создаются от служебного постановщика вместо автора.
+        """
+        for round_ in range(10):
+            if await self._load_users_once():
+                return
+            logger.warning("Кэш сотрудников пуст (раунд {}), повтор через 15 с", round_ + 1)
+            await asyncio.sleep(15)
+        logger.error("Не удалось загрузить сотрудников Planfix, постановщик будет служебный")
+
+    async def users_refresher(self, interval: int = 86400) -> None:
+        """Фоновое обновление кэша сотрудников (раз в сутки; подхватывает новых сотрудников и смену почт)."""
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.load_users()
+            except Exception as e:
+                logger.warning("Обновление кэша сотрудников: {}", e)
 
     def find_user_id(self, *, email: str = "", name: str = "") -> Optional[str]:
         """Сопоставление сотрудника: точная почта -> точное имя -> префикс почты + имя."""

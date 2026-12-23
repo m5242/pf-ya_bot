@@ -163,6 +163,10 @@ def build_bot(
         assigner = catalog.assigner_overrides.get(login.lower())
         if assigner is None:
             assigner = pf.find_user_id(email=login, name=display_name)
+        if assigner is None and (not pf.users_loaded or pf.users_cache_age > 300):
+            # кэш пуст или устарел (сеть/DNS на старте) — пробуем ещё раз свежим запросом
+            await pf.load_users()
+            assigner = pf.find_user_id(email=login, name=display_name)
         if assigner is None:
             assigner = catalog.assigner
             logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)

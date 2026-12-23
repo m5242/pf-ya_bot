@@ -31,10 +31,12 @@ async def main() -> None:
     logger.info("Webhook-приёмник Planfix: http://{}:{}/pf/event", settings.web_host, settings.web_port)
 
     poller_task = asyncio.create_task(poller.run())
+    users_task = asyncio.create_task(pf.users_refresher())
     try:
         await bot.run()
     finally:
         poller.stop()
+        users_task.cancel()
         await poller_task
         await runner.cleanup()
         await pf.close()

@@ -1,4 +1,5 @@
 import asyncio
+import html
 import re
 from typing import Optional
 
@@ -13,7 +14,9 @@ TELEmost_PREFIX = "[Телемост]"
 
 
 def _strip_html(text: str) -> str:
-    return TAG_RE.sub("", text or "").strip()
+    # теги вырезаем, сущности (&nbsp; &amp; ...) декодируем, nbsp -> обычный пробел
+    text = html.unescape(TAG_RE.sub("", text or ""))
+    return text.replace("\xa0", " ").strip()
 
 
 class PlanfixPoller:
