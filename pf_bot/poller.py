@@ -55,7 +55,7 @@ class PlanfixPoller:
         for binding in self._store.bindings_pending_close():
             self._store.set_binding_closed(binding.task_id, int(time.time()))
             self._store.set_binding_reopen(binding.task_id, None)
-            await self._post(binding, "🔒 Обращение автоматически завершено (3 суток после последнего комментария).")
+            await self._post(binding, f"🔒 Обращение №{binding.task_id} автоматически завершено (3 суток после последнего комментария).")
         for binding in self._store.all_bindings():
             await self._sync_task(binding)
 
@@ -95,7 +95,7 @@ class PlanfixPoller:
                 self._store.set_binding_reopen(task_id, binding.reopen_until)
                 await self._post(
                     binding,
-                    "💬 Новый комментарий по завершённому обращению — оно открыто снова, "
+                    f"💬 Новый комментарий по завершённому обращению №{task_id} — оно открыто снова, "
                     "автоматически завершится через 3 суток.",
                 )
             await self._post(binding, f"💬 {author}:\n{text}")
@@ -114,7 +114,7 @@ class PlanfixPoller:
             self._store.set_binding_closed(task_id, binding.closed_at)
             await self._post(
                 binding,
-                f"✅ Обращение завершено (статус в Planfix: {info['name']}).",
+                f"✅ Обращение №{task_id} завершено (статус в Planfix: {info['name']}).",
             )
         elif info["is_active"] and binding.closed_at is not None:
             # задачу вернули в работу — обращение снова открыто
@@ -122,4 +122,4 @@ class PlanfixPoller:
             binding.reopen_until = None
             self._store.set_binding_closed(task_id, None)
             self._store.set_binding_reopen(task_id, None)
-            await self._post(binding, "🔄 Задача снова в работе — обращение открыто.")
+            await self._post(binding, f"🔄 Задача №{task_id} снова в работе — обращение открыто.")
