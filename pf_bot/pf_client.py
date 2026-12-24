@@ -196,12 +196,28 @@ class PlanfixClient:
             await asyncio.sleep(3 * (attempt + 1))
         return None
 
-    async def add_comment(self, task_id: int, text: str) -> bool:
+    async def add_comment(
+        self,
+        task_id: int,
+        text: str,
+        owner: Optional[str] = None,
+        notify_assignee: bool = False,
+    ) -> bool:
+        """Комментарий в задачу.
+
+        owner — автор (например user:16 «PlanFix System»), по умолчанию —
+        владелец токена. notify_assignee — уведомить исполнителей задачи.
+        """
+        payload: Dict[str, Any] = {"description": text}
+        if owner:
+            payload["owner"] = {"id": owner}
+        if notify_assignee:
+            payload["recipients"] = {"roles": ["assignee"]}
         last_err = None
         for attempt in range(3):
             try:
                 data = await self._request(
-                    "POST", f"/task/{task_id}/comments/", {"description": text}
+                    "POST", f"/task/{task_id}/comments/", payload
                 )
                 if data is not None:
                     return True
@@ -212,7 +228,7 @@ class PlanfixClient:
         return False
 
     async def get_task_status_info(self, task_id: int) -> Optional[Dict[str, Any]]:
-        """Статус задачи: {"name": ..., "is_active": bool} (isActive из Planfix)."""
+        """Статус задачи: {"id", "name", "is_active"} (isActive из Planfix)."""
         data = await self._request("GET", f"/task/{task_id}?fields=status")
         if not data:
             return None
@@ -220,12 +236,25 @@ class PlanfixClient:
         status = t.get("status")
         if isinstance(status, dict):
             return {
+                "id": status.get("id"),
                 "name": status.get("name") or str(status.get("id")),
                 "is_active": bool(status.get("isActive")),
             }
         if isinstance(status, str):
-            return {"name": status, "is_active": True}
+            return {"id": None, "name": status, "is_active": True}
         return None
+
+    async def set_task_status(self, task_id: int, status_id: int) -> bool:
+        for attempt in range(3):
+            data = await self._request(
+                "POST", f"/task/{task_id}", {"status": {"id": status_id}}
+            )
+            if data is not None:
+                return True
+            logger.warning("set_task_status {} -> {}: попытка {} не удалась",
+                           task_id, status_id, attempt + 1)
+            await asyncio.sleep(2 * (attempt + 1))
+        return False
 
     async def list_comments(self, task_id: int) -> Optional[List[Dict[str, Any]]]:
         data = await self._request("POST", f"/task/{task_id}/comments/list", {

@@ -2,7 +2,7 @@ import asyncio
 import html
 import re
 import time
-from typing import Optional
+from typing import List, Optional
 
 from loguru import logger
 
@@ -30,11 +30,13 @@ class PlanfixPoller:
     чтобы не спамить историей.
     """
 
-    def __init__(self, store: Store, pf: PlanfixClient, tm: TelemostClient, interval: int = 60):
+    def __init__(self, store: Store, pf: PlanfixClient, tm: TelemostClient,
+                 interval: int = 60, closed_status_ids: Optional[List[int]] = None):
         self._store = store
         self._pf = pf
         self._tm = tm
         self._interval = interval
+        self._closed_status_ids = set(closed_status_ids or [])
         self._running = False
 
     async def run(self) -> None:
@@ -108,7 +110,11 @@ class PlanfixPoller:
         if prev is not None and prev != info["name"]:
             await self._post(binding, f"📋 Статус задачи: {info['name']}")
 
-        if not info["is_active"] and binding.closed_at is None and binding.reopen_until is None:
+        is_closed = (
+            info["id"] in self._closed_status_ids if info["id"] is not None
+            else not info["is_active"]
+        )
+        if is_closed and binding.closed_at is None and binding.reopen_until is None:
             # задача завершена/отклонена в Planfix — обращение закрывается
             binding.closed_at = int(time.time())
             self._store.set_binding_closed(task_id, binding.closed_at)
@@ -116,7 +122,7 @@ class PlanfixPoller:
                 binding,
                 f"✅ Обращение №{task_id} завершено (статус в Planfix: {info['name']}).",
             )
-        elif info["is_active"] and binding.closed_at is not None:
+        elif not is_closed and binding.closed_at is not None:
             # задачу вернули в работу — обращение снова открыто
             binding.closed_at = None
             binding.reopen_until = None

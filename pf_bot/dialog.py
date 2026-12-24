@@ -1,5 +1,6 @@
 from typing import Optional
 import json
+import time
 
 from loguru import logger
 from yandex_bot_client import (
@@ -150,7 +151,8 @@ def build_bot(
         display_name = (
             message.from_user.display_name or raw_from.get("name") or ""
         ).strip() or login
-        ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
+        ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
+                owner=catalog.assigner, notify_assignee=True)
         if not ok:
             await tm.send("⚠️ Не удалось добавить комментарий в Planfix.", chat_id=chat_id)
 
@@ -281,7 +283,8 @@ def build_bot(
             display_name = (
                 message.from_user.display_name or raw_from.get("name") or ""
             ).strip() or login
-            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}")
+            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
+                owner=catalog.assigner, notify_assignee=True)
             if ok:
                 binding = store.get_binding(task_id)
                 if binding and binding.chat_id:
@@ -355,7 +358,8 @@ def build_bot(
         text = st.pop("pending_text", None)
         display_name = st.pop("pending_from", None) or login
         if text:
-            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{text}")
+            ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{text}",
+                owner=catalog.assigner, notify_assignee=True)
             if not ok:
                 st["pending_text"] = text
                 st["pending_from"] = display_name
@@ -450,6 +454,16 @@ def build_bot(
         clear_state(b, login)
         text = "Обращение завершено."
         if task_id:
+            ok = await pf.set_task_status(task_id, catalog.done_status_id)
+            if ok:
+                store.set_binding_closed(task_id, int(time.time()))
+                store.set_binding_reopen(task_id, None)
+                text += f" Задача №{task_id} переведена в статус «Выполненная»."
+            else:
+                text += (
+                    f" ⚠️ Не удалось сменить статус задачи №{task_id} в Planfix — "
+                    "переведите вручную."
+                )
             text += f" Задача: {settings.task_url_template.format(task_id=task_id)}"
         text += "\nЧтобы создать новое обращение — выберите категорию:"
         await b.reply(text, _menu_keyboard(catalog))
@@ -481,7 +495,8 @@ def build_bot(
         if task_id is None:
             logger.warning("Для треда {} ({}) нет привязанной задачи", thread_id, login)
             return
-        ok = await pf.add_comment(task_id, f"[Телемост] {login}:\n{message.text}")
+        ok = await pf.add_comment(task_id, f"[Телемост] {login}:\n{message.text}",
+                                  owner=catalog.assigner, notify_assignee=True)
         if ok:
             logger.info("Комментарий из треда {} добавлен в задачу {}", thread_id, task_id)
         else:

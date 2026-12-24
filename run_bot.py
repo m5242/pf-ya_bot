@@ -20,7 +20,7 @@ async def main() -> None:
     pf = PlanfixClient(settings.planfix_base_url, settings.planfix_token)
     tm = TelemostClient(settings.yandex_bot_token)
     bot = build_bot(settings, catalog, store, pf, tm)
-    poller = PlanfixPoller(store, pf, tm)
+    poller = PlanfixPoller(store, pf, tm, closed_status_ids=catalog.closed_status_ids)
 
     # кэш сотрудников грузится в фоне: недоступность Planfix на старте
     # не должна блокировать webhook и polling
