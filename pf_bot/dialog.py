@@ -103,20 +103,6 @@ def build_bot(
     # Диагностика: логируем все входящие текстовые обновления, не перехватывая их
     bot.message_handler(filters=_log_update)(lambda message: False)
 
-    async def get_or_create_thread(login: str, cat: Category) -> Optional[int]:
-        """Тред категории в личном чате пользователя (создаётся при первом обращении)."""
-        thread_id = store.get_user_thread(login, cat.key)
-        if thread_id is not None:
-            return thread_id
-        mid = await tm.send(
-            f"🗂 {cat.title}\nВаши обращения по этой категории — в тред под этим сообщением.",
-            login=login,
-        )
-        if mid is not None:
-            store.set_user_thread(login, cat.key, mid)
-            logger.info("Тред «{}» создан для {}", cat.title, login)
-        return mid
-
     @bot.message_handler("/start")
     async def start(message: Message):
         await show_menu(bot.current_login())
@@ -208,9 +194,7 @@ def build_bot(
 
         clear_state(b, login)
         link = settings.task_url_template.format(task_id=task_id)
-        thread_id = await get_or_create_thread(login, cat)
-        if thread_id is not None:
-            store.bind_task(task_id, login, thread_id, title=short_text)
+        store.bind_task(task_id, login, 0, title=short_text)
         logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
 
         # Отдельный чат на обращение — там вся переписка по этой заявке
@@ -240,7 +224,7 @@ def build_bot(
         # Сессия обращения: следующие сообщения бот уточняет, в какую заявку
         # добавить (или отправляет сразу, если обращение выбрано явно)
         st["active_task"] = task_id
-        st["active_thread"] = thread_id
+        st["active_thread"] = None
         set_state(b, login, DialogState.in_session)
 
         chat_note = (
@@ -248,18 +232,7 @@ def build_bot(
             if chat_id
             else "Не удалось создать отдельный чат — переписка будет здесь.\n"
         )
-        # Сообщение в тред (ретроспектива категории) — до подтверждения,
-        # чтобы клавиатура сессии осталась на последнем сообщении бота
-        if thread_id is not None:
-            appeal_mid = await tm.send(
-                f"🆕 {item.title}\n{message.text}\nЗадача: {link}",
-                login=login,
-                thread_id=thread_id,
-            )
-            if appeal_mid is not None:
-                store.bind_message(login, appeal_mid, task_id)
-
-        # Подтверждение — последнее сообщение, сразу с кнопками сессии
+        # Подтверждение — единственное сообщение после создания, сразу с кнопками сессии
         await bot.reply(
             f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
             + chat_note,
