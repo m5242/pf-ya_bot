@@ -116,14 +116,19 @@ class PlanfixPoller:
             return
         prev = self._store.get_task_status(task_id)
         self._store.set_task_status(task_id, info["name"])
-        if prev is not None and prev != info["name"]:
-            await self._post(binding, f"📋 Статус задачи: {info['name']}")
 
         is_closed = (
             info["id"] in self._closed_status_ids if info["id"] is not None
             else not info["is_active"]
         )
-        if is_closed and binding.closed_at is None and binding.reopen_until is None:
+        closing = is_closed and binding.closed_at is None and binding.reopen_until is None
+        reopening = not is_closed and binding.closed_at is not None
+        if prev is not None and prev != info["name"] and not closing and not reopening:
+            # смена статуса без смены состояния обращения — просто информируем;
+            # при закрытии/возврате в работу статус уже в финальном сообщении
+            await self._post(binding, f"📋 Статус задачи: {info['name']}")
+
+        if closing:
             # задача завершена/отклонена в Planfix — обращение закрывается
             binding.closed_at = int(time.time())
             self._store.set_binding_closed(task_id, binding.closed_at)
@@ -131,7 +136,7 @@ class PlanfixPoller:
                 binding,
                 f"✅ Обращение №{task_id} завершено (статус в Planfix: {info['name']}).",
             )
-        elif not is_closed and binding.closed_at is not None:
+        elif reopening:
             # задачу вернули в работу — обращение снова открыто
             binding.closed_at = None
             binding.reopen_until = None
