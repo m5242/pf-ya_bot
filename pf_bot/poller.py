@@ -82,6 +82,15 @@ class PlanfixPoller:
                 if not first:
                     new_comments.append(c)
 
+        # list_comments отдаёт новые первыми (Desc) — перед отправкой разворачиваем,
+        # чтобы в Телемосте сообщения шли в хронологическом порядке
+        def _ts(c: dict) -> str:
+            dt = c.get("dateTime")
+            if isinstance(dt, dict):
+                return str(dt.get("datetime") or dt.get("dateTimeUtcSeconds") or "")
+            return str(dt or "")
+        new_comments.sort(key=lambda c: (_ts(c), c.get("id") or 0))
+
         reopened = False
         for c in new_comments:
             text = _strip_html(c.get("description") or "")
