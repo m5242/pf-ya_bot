@@ -63,6 +63,24 @@ class TelemostClient:
     async def post_to_thread(self, chat_id: str, thread_id: int, text: str) -> Optional[int]:
         return await self.send(text, chat_id=chat_id, thread_id=thread_id)
 
+    async def list_chats(self) -> Optional[List[Dict[str, Any]]]:
+        """Чаты бота (GET /chats/get/) — для поиска служебных чатов по имени."""
+        try:
+            async with self._session.get(f"{BASE_URL}/chats/get/") as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    logger.error("Telemost list_chats {}: {}", resp.status, body)
+                    return None
+                data = await resp.json(content_type=None)
+                if isinstance(data, list):
+                    return data
+                if isinstance(data, dict):
+                    # ответ вида {"ok": true, "data": [...]}
+                    return data.get("chats") or data.get("data") or []
+        except Exception as e:
+            logger.exception("Telemost list_chats: {}", e)
+        return None
+
     async def create_chat(self, name: str, description: str, logins: List[str]) -> Optional[Dict[str, Any]]:
         """Создаёт групповой чат с участниками; бот становится администратором.
 

@@ -17,6 +17,7 @@ class Settings:
     public_url: str
     categories_file: str
     database: str
+    analysts_chat_id: str = ""  # chat_id чата «Аналитики»; если пусто — ищем по имени
 
     @property
     def task_url_template(self) -> str:
@@ -43,4 +44,5 @@ def load_settings() -> Settings:
         public_url=os.getenv("PUBLIC_URL", "").rstrip("/"),
         categories_file=os.getenv("CATEGORIES_FILE", "categories.json"),
         database=os.getenv("DATABASE", "bot.db"),
+        analysts_chat_id=os.getenv("ANALYSTS_CHAT_ID", "").strip(),
     )

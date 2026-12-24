@@ -1,5 +1,8 @@
 from typing import Optional
+import asyncio
 import json
+import time
+from datetime import datetime
 
 from loguru import logger
 from yandex_bot_client import (
@@ -24,6 +27,79 @@ WELCOME = (
 )
 
 ASK_TEXT = "Опишите вашу проблему или запрос одним сообщением — по нему будет создана задача."
+
+ANALYSTS_CHAT_NAME = "Аналитики"
+PF_UNAVAILABLE_TIMEOUT = 300  # сколько секунд повторяем создание задачи, прежде чем слать алерт
+FALLBACK_RETRY_INTERVAL = 60  # пауза между повторными попытками
+
+
+async def resolve_analysts_chat(tm: TelemostClient, settings: Settings) -> Optional[str]:
+    """chat_id чата аналитиков: из env или поиск по имени среди чатов бота."""
+    if settings.analysts_chat_id:
+        return settings.analysts_chat_id
+    chats = await tm.list_chats() or []
+    for c in chats:
+        name = str(c.get("name") or c.get("title") or "").strip()
+        cid = c.get("chat_id") or c.get("id")
+        if name == ANALYSTS_CHAT_NAME and cid:
+            logger.info("Чат «{}» найден: {}", ANALYSTS_CHAT_NAME, cid)
+            return str(cid)
+    logger.error("Чат «{}» не найден среди чатов бота", ANALYSTS_CHAT_NAME)
+    return None
+
+
+async def run_pf_fallback(
+    *,
+    bot: Bot,
+    tm: TelemostClient,
+    settings: Settings,
+    catalog: Catalog,
+    login: str,
+    cat_key: str,
+    item_key: int,
+    display_name: str,
+    text: str,
+    create_task,
+    finalize,
+    timeout: float = PF_UNAVAILABLE_TIMEOUT,
+    interval: float = FALLBACK_RETRY_INTERVAL,
+) -> None:
+    """Фоновые повторы создания задачи; по таймауту — алерт в чат аналитиков.
+
+    create_task() -> Optional[int], finalize(task_id) -> str (текст подтверждения).
+    """
+    cat = catalog.categories.get(cat_key)
+    item = catalog.find_item(cat_key, item_key)
+    if cat is None or item is None:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await asyncio.sleep(interval)
+        task_id = await create_task()
+        if task_id is not None:
+            logger.info("Задача для {} создана повторной попыткой: {}", login, task_id)
+            try:
+                confirm = await finalize(task_id)
+                await bot.send_message(login, confirm, SESSION_KEYBOARD)
+            except Exception as e:  # noqa: BLE001
+                logger.exception("Финализация повторно созданной задачи {} для {}: {}", task_id, login, e)
+            return
+    chat_id = await resolve_analysts_chat(tm, settings)
+    if chat_id is None:
+        return
+    when = datetime.now().strftime("%d.%m.%Y %H:%M")
+    await tm.send(
+        "🚨 Planfix недоступен — заявка в поддержку сотрудников НЕ создана\n"
+        f"Обратившийся: {display_name} ({login})\n"
+        f"Категория: {cat.title} — {item.title}\n"
+        f"Заявка получена: {when}\n\n"
+        f"Текст заявки:\n{text}",
+        chat_id=chat_id,
+    )
+    logger.warning(
+        "Заявка от {} не создана за {}с — оповещение отправлено в чат «{}»",
+        login, timeout, ANALYSTS_CHAT_NAME,
+    )
 
 
 class DialogState(State):
@@ -114,6 +190,124 @@ def build_bot(
         logger.info("Задача {} возвращена в работу сообщением из Телемоста", task_id)
         return True
 
+    async def _resolve_assigner(login: str, display_name: str) -> str:
+        """Постановщик — сотрудник, написавший в бота: ищем в Planfix по почте, затем по ФИО."""
+        assigner = catalog.assigner_overrides.get(login.lower())
+        if assigner is None:
+            assigner = pf.find_user_id(email=login, name=display_name)
+        if assigner is None and (not pf.users_loaded or pf.users_cache_age > 300):
+            # кэш пуст или устарел (сеть/DNS на старте) — пробуем ещё раз свежим запросом
+            await pf.load_users()
+            assigner = pf.find_user_id(email=login, name=display_name)
+        if assigner is None:
+            assigner = catalog.assigner
+            logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)
+        return assigner
+
+    def _short_text(text: str) -> str:
+        short = text.splitlines()[0].strip()
+        return short[:100].rstrip() + "…" if len(short) > 100 else short
+
+    async def _create_task(login: str, cat: Category, item, display_name: str, text: str) -> Optional[int]:
+        return await pf.create_task(
+            name=f"{_short_text(text)}. {display_name}",
+            description=text,
+            template_id=catalog.template_id,
+            assigner=await _resolve_assigner(login, display_name),
+            custom_fields=[
+                {"field": {"id": catalog.title_field_id}, "value": _short_text(text)},
+                {"field": {"id": catalog.problem_field_id}, "value": str(item.key)},
+            ],
+        )
+
+    async def _finalize_appeal(
+        login: str, cat: Category, item, display_name: str, text: str, task_id: int
+    ) -> str:
+        """После создания задачи: чат обращения, seen-комментарии, сессия. Возвращает текст подтверждения."""
+        short_text = _short_text(text)
+        link = settings.task_url_template.format(task_id=task_id)
+        store.bind_task(task_id, login, 0, title=short_text)
+        logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
+
+        # Отдельный чат на обращение — там вся переписка по этой заявке
+        chat_name = f"Заявка №{task_id}: {item.title}"
+        chat = await tm.create_chat(chat_name, link, [login])
+        chat_id = chat["chat_id"] if chat else None
+        if chat_id:
+            store.bind_chat(chat_id, login, task_id)
+            store.set_binding_chat(task_id, chat_id)
+            if chat.get("invite_link"):
+                store.set_binding_chat_url(task_id, chat["invite_link"])
+            await tm.send(
+                f"🆕 Обращение от {display_name}\nКатегория: {item.title}\n"
+                f"Задача: {link}\nПишите здесь всё по этой заявке.",
+                chat_id=chat_id,
+            )
+            logger.info("Чат обращения {} создан для задачи {} (invite: {})",
+                        chat_id, task_id, bool(chat.get("invite_link")))
+        else:
+            logger.error("Не удалось создать чат обращения для задачи {}", task_id)
+
+        # Сидим комментарии/статус сразу, чтобы поллер не проглатывал первые ответы из PF
+        comments = await pf.list_comments(task_id)
+        for c in comments or []:
+            if c.get("id") is not None:
+                store.mark_comment_seen(task_id, c["id"])
+        status = await pf.get_task_status(task_id)
+        if status:
+            store.set_task_status(task_id, status)
+
+        # Сессия обращения: следующие сообщения бот уточняет, в какую заявку
+        # добавить (или отправляет сразу, если обращение выбрано явно)
+        st = bot.state(login)
+        st.pop("category", None)
+        st.pop("option", None)
+        st["active_task"] = task_id
+        st["active_thread"] = None
+        set_state(bot, login, DialogState.in_session)
+
+        chat_note = (
+            f"Диалог по заявке ведём в отдельном чате «{chat_name}».\n"
+            if chat_id
+            else "Не удалось создать отдельный чат — переписка будет здесь.\n"
+        )
+        return (
+            f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
+            + chat_note
+        )
+
+    _pending_fallbacks: dict[str, asyncio.Task] = {}
+
+    def _schedule_fallback(login: str, cat_key: str, item_key: int, display_name: str, text: str) -> None:
+        """Planfix недоступен: повторяем создание задачи в фоне, по таймауту — алерт аналитикам."""
+        async def _create() -> Optional[int]:
+            cat = catalog.categories.get(cat_key)
+            item = catalog.find_item(cat_key, item_key)
+            if cat is None or item is None:
+                return None
+            return await _create_task(login, cat, item, display_name, text)
+
+        async def _finalize(task_id: int) -> str:
+            cat = catalog.categories.get(cat_key)
+            item = catalog.find_item(cat_key, item_key)
+            return await _finalize_appeal(login, cat, item, display_name, text, task_id)
+
+        old = _pending_fallbacks.pop(login, None)
+        if old and not old.done():
+            old.cancel()
+        _pending_fallbacks[login] = asyncio.create_task(
+            run_pf_fallback(
+                bot=bot, tm=tm, settings=settings, catalog=catalog,
+                login=login, cat_key=cat_key, item_key=item_key,
+                display_name=display_name, text=text,
+                create_task=_create, finalize=_finalize,
+            )
+        )
+        logger.warning(
+            "Planfix недоступен: заявка {} будет повторяться {}с, при неудаче — алерт в чат «{}»",
+            login, PF_UNAVAILABLE_TIMEOUT, ANALYSTS_CHAT_NAME,
+        )
+
     def _log_update(update: dict) -> bool:
         logger.info("UPDATE: {}", json.dumps(update, ensure_ascii=False)[:600])
         return False
@@ -167,8 +361,10 @@ def build_bot(
         b = Bot.current()
         login = b.current_login()
         st = b.state(login)
-        cat = catalog.categories.get(st.get("category", ""))
-        item = catalog.find_item(st.get("category", ""), st.get("option", -1))
+        cat_key = st.get("category", "")
+        item_key = st.get("option", -1)
+        cat = catalog.categories.get(cat_key)
+        item = catalog.find_item(cat_key, item_key)
         if cat is None or item is None:
             clear_state(b, login)
             await show_menu(login)
@@ -179,89 +375,23 @@ def build_bot(
             message.from_user.display_name or raw_from.get("name") or ""
         ).strip() or login
 
-        # Постановщик — сотрудник, написавший в бота: ищем в Planfix по почте, затем по ФИО
-        assigner = catalog.assigner_overrides.get(login.lower())
-        if assigner is None:
-            assigner = pf.find_user_id(email=login, name=display_name)
-        if assigner is None and (not pf.users_loaded or pf.users_cache_age > 300):
-            # кэш пуст или устарел (сеть/DNS на старте) — пробуем ещё раз свежим запросом
-            await pf.load_users()
-            assigner = pf.find_user_id(email=login, name=display_name)
-        if assigner is None:
-            assigner = catalog.assigner
-            logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)
-
-        short_text = message.text.splitlines()[0].strip()
-        if len(short_text) > 100:
-            short_text = short_text[:100].rstrip() + "…"
-
-        task_id = await pf.create_task(
-            name=f"{short_text}. {display_name}",
-            description=message.text,
-            template_id=catalog.template_id,
-            assigner=assigner,
-            custom_fields=[
-                {"field": {"id": catalog.title_field_id}, "value": short_text},
-                {"field": {"id": catalog.problem_field_id}, "value": str(item.key)},
-            ],
-        )
+        task_id = await _create_task(login, cat, item, display_name, message.text)
         if task_id is None:
             await bot.reply(
                 "Не удалось создать задачу в Planfix. Попробуйте отправить текст ещё раз "
                 "или обратитесь к администратору бота."
             )
+            # фоном повторяем попытки; если за 5 минут не вышло — алерт в чат аналитиков
+            _schedule_fallback(login, cat_key, item_key, display_name, message.text)
             return
 
-        clear_state(b, login)
-        link = settings.task_url_template.format(task_id=task_id)
-        store.bind_task(task_id, login, 0, title=short_text)
-        logger.info("Создана задача {} ({}/{}) для {}", task_id, cat.key, item.key, login)
+        pending = _pending_fallbacks.pop(login, None)
+        if pending and not pending.done():
+            pending.cancel()  # задача всё же создалась — повторы не нужны
 
-        # Отдельный чат на обращение — там вся переписка по этой заявке
-        chat_name = f"Заявка №{task_id}: {item.title}"
-        chat = await tm.create_chat(chat_name, link, [login])
-        chat_id = chat["chat_id"] if chat else None
-        if chat_id:
-            store.bind_chat(chat_id, login, task_id)
-            store.set_binding_chat(task_id, chat_id)
-            if chat.get("invite_link"):
-                store.set_binding_chat_url(task_id, chat["invite_link"])
-            await tm.send(
-                f"🆕 Обращение от {display_name}\nКатегория: {item.title}\n"
-                f"Задача: {link}\nПишите здесь всё по этой заявке.",
-                chat_id=chat_id,
-            )
-            logger.info("Чат обращения {} создан для задачи {} (invite: {})",
-                        chat_id, task_id, bool(chat.get("invite_link")))
-        else:
-            logger.error("Не удалось создать чат обращения для задачи {}", task_id)
-
-        # Сидим комментарии/статус сразу, чтобы поллер не проглатывал первые ответы из PF
-        comments = await pf.list_comments(task_id)
-        for c in comments or []:
-            if c.get("id") is not None:
-                store.mark_comment_seen(task_id, c["id"])
-        status = await pf.get_task_status(task_id)
-        if status:
-            store.set_task_status(task_id, status)
-
-        # Сессия обращения: следующие сообщения бот уточняет, в какую заявку
-        # добавить (или отправляет сразу, если обращение выбрано явно)
-        st["active_task"] = task_id
-        st["active_thread"] = None
-        set_state(b, login, DialogState.in_session)
-
-        chat_note = (
-            f"Диалог по заявке ведём в отдельном чате «{chat_name}».\n"
-            if chat_id
-            else "Не удалось создать отдельный чат — переписка будет здесь.\n"
-        )
         # Подтверждение — единственное сообщение после создания, сразу с кнопками сессии
-        await bot.reply(
-            f"✅ Обращение принято.\nКатегория: {item.title}\nЗадача в Planfix: {link}\n"
-            + chat_note,
-            SESSION_KEYBOARD,
-        )
+        confirm = await _finalize_appeal(login, cat, item, display_name, message.text, task_id)
+        await bot.reply(confirm, SESSION_KEYBOARD)
 
     @bot.message_handler(state=DialogState.in_session)
     async def session_message(message: Message):
