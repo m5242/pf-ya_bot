@@ -199,16 +199,20 @@ def build_bot(
 
         # Отдельный чат на обращение — там вся переписка по этой заявке
         chat_name = f"Заявка №{task_id}: {item.title}"
-        chat_id = await tm.create_chat(chat_name, link, [login])
+        chat = await tm.create_chat(chat_name, link, [login])
+        chat_id = chat["chat_id"] if chat else None
         if chat_id:
             store.bind_chat(chat_id, login, task_id)
             store.set_binding_chat(task_id, chat_id)
+            if chat.get("invite_link"):
+                store.set_binding_chat_url(task_id, chat["invite_link"])
             await tm.send(
                 f"🆕 Обращение от {display_name}\nКатегория: {item.title}\n"
                 f"Задача: {link}\nПишите здесь всё по этой заявке.",
                 chat_id=chat_id,
             )
-            logger.info("Чат обращения {} создан для задачи {}", chat_id, task_id)
+            logger.info("Чат обращения {} создан для задачи {} (invite: {})",
+                        chat_id, task_id, bool(chat.get("invite_link")))
         else:
             logger.error("Не удалось создать чат обращения для задачи {}", task_id)
 
@@ -373,12 +377,19 @@ def build_bot(
             await b.reply("У вас пока нет обращений.", SESSION_KEYBOARD)
             return
         kb = Keyboard()
+        no_link = []
         for bind in bindings:
             title = bind.title or f"Задача №{bind.task_id}"
             label = f"№{bind.task_id} {title}"[:80]
-            kb.row(Keyboard.button(label, cmd=f"appeal_{bind.task_id}"))
+            if bind.chat_url:
+                # invite_link открывает чат обращения сразу в Телемосте
+                kb.row(Keyboard.button(label, url=bind.chat_url))
+            else:
+                no_link.append((label, bind.task_id))
+        for label, task_id in no_link:
+            kb.row(Keyboard.button(label, cmd=f"appeal_{task_id}"))
         kb.row(Keyboard.button("◀ Назад", cmd="backsess"))
-        await b.reply("Ваши обращения (последние 20) — нажмите, чтобы продолжить переписку:", kb.build())
+        await b.reply("Ваши обращения (последние 20) — нажмите, чтобы открыть чат заявки:", kb.build())
 
     @bot.button_handler("backsess")
     async def on_backsess(callback: CallbackQuery):

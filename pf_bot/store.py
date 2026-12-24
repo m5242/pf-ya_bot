@@ -13,6 +13,7 @@ class TaskBinding:
     chat_id: Optional[str] = None  # отдельный чат обращения (если создан)
     closed_at: Optional[int] = None  # когда обращение завершилось (NULL = открыто)
     reopen_until: Optional[int] = None  # авто-закрытие после комментария по закрытой задаче
+    chat_url: Optional[str] = None  # invite_link чата обращения (переход из «Моих обращений»)
 
 
 class Store:
@@ -72,6 +73,7 @@ class Store:
             "ALTER TABLE task_binding ADD COLUMN chat_id TEXT",
             "ALTER TABLE task_binding ADD COLUMN closed_at INTEGER",
             "ALTER TABLE task_binding ADD COLUMN reopen_until INTEGER",
+            "ALTER TABLE task_binding ADD COLUMN chat_url TEXT",
         ):
             try:
                 self._conn.execute(stmt)
@@ -129,7 +131,7 @@ class Store:
     def get_binding(self, task_id: int) -> Optional[TaskBinding]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until"
+                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until, chat_url"
                 " FROM task_binding WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
@@ -137,34 +139,31 @@ class Store:
             return None
         return TaskBinding(
             task_id=row[0], user_login=row[1], thread_id=row[2], title=row[3],
-            chat_id=row[4], closed_at=row[5], reopen_until=row[6],
-        )
+            chat_id=row[4], closed_at=row[5], reopen_until=row[6], chat_url=row[7])
 
     def bindings_by_login(self, user_login: str) -> List[TaskBinding]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until"
+                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until, chat_url"
                 " FROM task_binding WHERE user_login = ? ORDER BY task_id DESC LIMIT 20",
                 (user_login,),
             ).fetchall()
         return [TaskBinding(
             task_id=r[0], user_login=r[1], thread_id=r[2], title=r[3],
-            chat_id=r[4], closed_at=r[5], reopen_until=r[6],
-        ) for r in rows]
+            chat_id=r[4], closed_at=r[5], reopen_until=r[6], chat_url=r[7]) for r in rows]
 
     def open_bindings_by_login(self, user_login: str) -> List[TaskBinding]:
         """Открытые (незавершённые) обращения — для выбора, куда добавить сообщение."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until"
+                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until, chat_url"
                 " FROM task_binding WHERE user_login = ? AND closed_at IS NULL"
                 " ORDER BY task_id DESC LIMIT 20",
                 (user_login,),
             ).fetchall()
         return [TaskBinding(
             task_id=r[0], user_login=r[1], thread_id=r[2], title=r[3],
-            chat_id=r[4], closed_at=r[5], reopen_until=r[6],
-        ) for r in rows]
+            chat_id=r[4], closed_at=r[5], reopen_until=r[6], chat_url=r[7]) for r in rows]
 
     def set_binding_closed(self, task_id: int, closed_at: Optional[int]) -> None:
         """NULL = обращение открыто; иначе unix-time завершения."""
@@ -172,6 +171,14 @@ class Store:
             self._conn.execute(
                 "UPDATE task_binding SET closed_at = ? WHERE task_id = ?",
                 (closed_at, task_id),
+            )
+            self._conn.commit()
+
+    def set_binding_chat_url(self, task_id: int, chat_url: Optional[str]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE task_binding SET chat_url = ? WHERE task_id = ?",
+                (chat_url, task_id),
             )
             self._conn.commit()
 
@@ -189,15 +196,14 @@ class Store:
         now = int(time.time())
         with self._lock:
             rows = self._conn.execute(
-                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until"
+                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until, chat_url"
                 " FROM task_binding WHERE closed_at IS NULL AND reopen_until IS NOT NULL"
                 " AND reopen_until <= ?",
                 (now,),
             ).fetchall()
         return [TaskBinding(
             task_id=r[0], user_login=r[1], thread_id=r[2], title=r[3],
-            chat_id=r[4], closed_at=r[5], reopen_until=r[6],
-        ) for r in rows]
+            chat_id=r[4], closed_at=r[5], reopen_until=r[6], chat_url=r[7]) for r in rows]
 
     def bind_message(self, user_login: str, message_id: int, task_id: int) -> None:
         """Привязка конкретного сообщения треда к задаче."""
@@ -242,13 +248,12 @@ class Store:
     def all_bindings(self) -> List[TaskBinding]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until"
+                "SELECT task_id, user_login, thread_id, title, chat_id, closed_at, reopen_until, chat_url"
                 " FROM task_binding"
             ).fetchall()
         return [TaskBinding(
             task_id=r[0], user_login=r[1], thread_id=r[2], title=r[3],
-            chat_id=r[4], closed_at=r[5], reopen_until=r[6],
-        ) for r in rows]
+            chat_id=r[4], closed_at=r[5], reopen_until=r[6], chat_url=r[7]) for r in rows]
 
     # --- статусы и комментарии (поллер) ---
 
