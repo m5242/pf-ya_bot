@@ -18,10 +18,13 @@ async def main() -> None:
     catalog = load_catalog(settings.categories_file)
     store = Store(settings.database)
     pf = PlanfixClient(settings.planfix_base_url, settings.planfix_token)
-    await pf.load_users()
     tm = TelemostClient(settings.yandex_bot_token)
     bot = build_bot(settings, catalog, store, pf, tm)
     poller = PlanfixPoller(store, pf, tm)
+
+    # кэш сотрудников грузится в фоне: недоступность Planfix на старте
+    # не должна блокировать webhook и polling
+    first_load = asyncio.create_task(pf.load_users())
 
     app = create_app(store, tm)
     runner = web.AppRunner(app)
@@ -36,6 +39,7 @@ async def main() -> None:
         await bot.run()
     finally:
         poller.stop()
+        first_load.cancel()
         users_task.cancel()
         await poller_task
         await runner.cleanup()

@@ -184,13 +184,17 @@ class PlanfixClient:
         if participants:
             payload["participants"] = {"users": self._users(participants)}
 
-        data = await self._request("POST", "/task/", payload)
-        if not data:
-            return None
-        task_id = data.get("id")
-        if task_id is None and isinstance(data.get("task"), dict):
-            task_id = data["task"].get("id")
-        return task_id if isinstance(task_id, int) else None
+        for attempt in range(3):
+            data = await self._request("POST", "/task/", payload)
+            if data:
+                task_id = data.get("id")
+                if task_id is None and isinstance(data.get("task"), dict):
+                    task_id = data["task"].get("id")
+                if isinstance(task_id, int):
+                    return task_id
+            logger.warning("create_task: попытка {} не удалась", attempt + 1)
+            await asyncio.sleep(3 * (attempt + 1))
+        return None
 
     async def add_comment(self, task_id: int, text: str) -> bool:
         last_err = None
