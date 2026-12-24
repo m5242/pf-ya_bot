@@ -190,19 +190,21 @@ def build_bot(
         logger.info("Задача {} возвращена в работу сообщением из Телемоста", task_id)
         return True
 
-    async def _resolve_assigner(login: str, display_name: str) -> str:
-        """Постановщик — сотрудник, написавший в бота: ищем в Planfix по почте, затем по ФИО."""
-        assigner = catalog.assigner_overrides.get(login.lower())
-        if assigner is None:
-            assigner = pf.find_user_id(email=login, name=display_name)
-        if assigner is None and (not pf.users_loaded or pf.users_cache_age > 300):
+    async def _resolve_pf_user(login: str, display_name: str) -> str:
+        """Сотрудник Planfix по логину/ФИО Телемоста: для постановщика задачи и автора комментариев.
+
+        Ищем по почте, затем по ФИО; при пустом/устаревшем кэше — свежий запрос."""
+        uid = catalog.assigner_overrides.get(login.lower())
+        if uid is None:
+            uid = pf.find_user_id(email=login, name=display_name)
+        if uid is None and (not pf.users_loaded or pf.users_cache_age > 300):
             # кэш пуст или устарел (сеть/DNS на старте) — пробуем ещё раз свежим запросом
             await pf.load_users()
-            assigner = pf.find_user_id(email=login, name=display_name)
-        if assigner is None:
-            assigner = catalog.assigner
-            logger.warning("Сотрудник {} ({}) не найден в Planfix, постановщик — {}", display_name, login, assigner)
-        return assigner
+            uid = pf.find_user_id(email=login, name=display_name)
+        if uid is None:
+            uid = catalog.assigner
+            logger.warning("Сотрудник {} ({}) не найден в Planfix, автор — {}", display_name, login, uid)
+        return uid
 
     def _short_text(text: str) -> str:
         short = text.splitlines()[0].strip()
@@ -213,7 +215,7 @@ def build_bot(
             name=f"{_short_text(text)}. {display_name}",
             description=text,
             template_id=catalog.template_id,
-            assigner=await _resolve_assigner(login, display_name),
+            assigner=await _resolve_pf_user(login, display_name),
             custom_fields=[
                 {"field": {"id": catalog.title_field_id}, "value": _short_text(text)},
                 {"field": {"id": catalog.problem_field_id}, "value": str(item.key)},
@@ -351,8 +353,9 @@ def build_bot(
         ).strip() or login
         if await reopen_if_closed(task_id):
             await tm.send(f"🔄 Задача №{task_id} возвращена в работу.", chat_id=chat_id)
+        owner = await _resolve_pf_user(login, display_name)
         ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
-                owner=catalog.assigner, notify_assignee=True)
+                owner=owner, notify_assignee=True)
         if not ok:
             await tm.send("⚠️ Не удалось добавить комментарий в Planfix.", chat_id=chat_id)
 
@@ -411,8 +414,9 @@ def build_bot(
                 message.from_user.display_name or raw_from.get("name") or ""
             ).strip() or login
             reopened = await reopen_if_closed(task_id)
+            owner = await _resolve_pf_user(login, display_name)
             ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
-                owner=catalog.assigner, notify_assignee=True)
+                owner=owner, notify_assignee=True)
             if ok:
                 binding = store.get_binding(task_id)
                 if binding and binding.chat_id:
@@ -488,8 +492,9 @@ def build_bot(
         display_name = st.pop("pending_from", None) or login
         if text:
             reopened = await reopen_if_closed(task_id)
+            owner = await _resolve_pf_user(login, display_name)
             ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{text}",
-                owner=catalog.assigner, notify_assignee=True)
+                owner=owner, notify_assignee=True)
             if not ok:
                 st["pending_text"] = text
                 st["pending_from"] = display_name
@@ -608,8 +613,9 @@ def build_bot(
         if task_id is None:
             logger.warning("Для треда {} ({}) нет привязанной задачи", thread_id, login)
             return
+        owner = await _resolve_pf_user(login, login)
         ok = await pf.add_comment(task_id, f"[Телемост] {login}:\n{message.text}",
-                                  owner=catalog.assigner, notify_assignee=True)
+                                  owner=owner, notify_assignee=True)
         if ok:
             logger.info("Комментарий из треда {} добавлен в задачу {}", thread_id, task_id)
         else:
