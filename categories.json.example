@@ -117,7 +117,7 @@
         },
         {
           "key": 8,
-          "title": "Другое (не нашёл свой пункт)"
+          "title": "Мне лень искать нужный пункт, но мне есть, что сказать"
         }
       ]
     },
@@ -168,5 +168,12 @@
   "assigner": "user:16",
   "assigner_overrides": {
     "infars@infars.ru": "user:16"
-  }
+  },
+  "done_status_id": 6,
+  "closed_status_ids": [
+    3,
+    5,
+    6,
+    7
+  ]
 }
