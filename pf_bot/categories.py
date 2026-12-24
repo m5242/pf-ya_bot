@@ -23,7 +23,7 @@ class Catalog:
     title_field_id: int  # «Название проблемы»
     assigner: str  # постановщик по умолчанию (служебный)
     assigner_overrides: Dict[str, str]  # логин Телемоста (lower) -> id постановщика
-    done_status_id: int  # статус «Выполненная» — ставится по кнопке «Завершить»
+    work_status_id: int  # статус «В работе» — обращение возвращается в него при новом сообщении
     closed_status_ids: List[int]  # статусы, закрывающие обращение
     categories: Dict[str, Category]
 
@@ -53,7 +53,7 @@ def load_catalog(path: str) -> Catalog:
         title_field_id=int(raw.get("title_field_id", 25958)),
         assigner=str(raw.get("assigner", "user:16")),
         assigner_overrides={k.lower(): v for k, v in (raw.get("assigner_overrides") or {}).items()},
-        done_status_id=int(raw.get("done_status_id", 6)),
+        work_status_id=int(raw.get("work_status_id", 2)),
         closed_status_ids=[int(i) for i in raw.get("closed_status_ids", [3, 5, 6, 7])],
         categories=cats,
     )

@@ -169,7 +169,7 @@
   "assigner_overrides": {
     "infars@infars.ru": "user:16"
   },
-  "done_status_id": 6,
+  "work_status_id": 2,
   "closed_status_ids": [
     3,
     5,

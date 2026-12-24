@@ -1,6 +1,5 @@
 from typing import Optional
 import json
-import time
 
 from loguru import logger
 from yandex_bot_client import (
@@ -35,7 +34,6 @@ class DialogState(State):
 
 SESSION_KEYBOARD = (
     Keyboard()
-    .row(Keyboard.button("✅ Завершить обращение", cmd="finish"))
     .row(Keyboard.button("🆕 Новое обращение", cmd="new"))
     .row(Keyboard.button("📋 Мои обращения", cmd="mylist"))
     .build()
@@ -96,6 +94,26 @@ def build_bot(
     async def show_menu(login: str) -> None:
         await bot.send_message(login, WELCOME, _menu_keyboard(catalog))
 
+    async def reopen_if_closed(task_id: int) -> bool:
+        """Сообщение по завершённому обращению возвращает задачу в работу.
+
+        Статус меняется только так: обратившийся не может завершить задачу
+        сам — закрывает её исполнитель в Planfix.
+        """
+        binding = store.get_binding(task_id)
+        if binding is None or binding.closed_at is None:
+            return False
+        if not await pf.set_task_status(task_id, catalog.work_status_id):
+            logger.warning("Не удалось вернуть задачу {} в работу", task_id)
+            return False
+        store.set_binding_closed(task_id, None)
+        store.set_binding_reopen(task_id, None)
+        info = await pf.get_task_status_info(task_id)
+        if info:
+            store.set_task_status(task_id, info["name"])
+        logger.info("Задача {} возвращена в работу сообщением из Телемоста", task_id)
+        return True
+
     def _log_update(update: dict) -> bool:
         logger.info("UPDATE: {}", json.dumps(update, ensure_ascii=False)[:600])
         return False
@@ -137,6 +155,8 @@ def build_bot(
         display_name = (
             message.from_user.display_name or raw_from.get("name") or ""
         ).strip() or login
+        if await reopen_if_closed(task_id):
+            await tm.send(f"🔄 Задача №{task_id} возвращена в работу.", chat_id=chat_id)
         ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
                 owner=catalog.assigner, notify_assignee=True)
         if not ok:
@@ -260,6 +280,7 @@ def build_bot(
             display_name = (
                 message.from_user.display_name or raw_from.get("name") or ""
             ).strip() or login
+            reopened = await reopen_if_closed(task_id)
             ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{message.text}",
                 owner=catalog.assigner, notify_assignee=True)
             if ok:
@@ -268,7 +289,8 @@ def build_bot(
                     await tm.send(f"{display_name}: {message.text}", chat_id=binding.chat_id)
                 elif thread_id:
                     await tm.send(message.text, login=login, thread_id=thread_id)
-                await b.reply("✏️ Добавлено в задачу.", SESSION_KEYBOARD)
+                note = "\n🔄 Задача возвращена в работу." if reopened else ""
+                await b.reply(f"✏️ Добавлено в задачу.{note}", SESSION_KEYBOARD)
             else:
                 await b.reply(
                     "⚠️ Не удалось добавить комментарий в Planfix, попробуйте ещё раз.",
@@ -335,6 +357,7 @@ def build_bot(
         text = st.pop("pending_text", None)
         display_name = st.pop("pending_from", None) or login
         if text:
+            reopened = await reopen_if_closed(task_id)
             ok = await pf.add_comment(task_id, f"[Телемост] {display_name}:\n{text}",
                 owner=catalog.assigner, notify_assignee=True)
             if not ok:
@@ -348,12 +371,15 @@ def build_bot(
                 return True
             if binding.chat_id:
                 await tm.send(f"{display_name}: {text}", chat_id=binding.chat_id)
+        else:
+            reopened = False
         st["active_task"] = task_id
         st["active_thread"] = binding.thread_id
         set_state(b, login, DialogState.in_session)
         link = settings.task_url_template.format(task_id=task_id)
+        note = "\n🔄 Задача возвращена в работу." if reopened else ""
         await b.reply(
-            f"✅ Добавлено в обращение №{task_id}: {link}",
+            f"✅ Добавлено в обращение №{task_id}: {link}{note}",
             SESSION_KEYBOARD,
         )
         return True
@@ -424,33 +450,6 @@ def build_bot(
             SESSION_KEYBOARD,
         )
         return True
-
-    @bot.button_handler("finish")
-    async def on_finish(callback: CallbackQuery):
-        b = Bot.current()
-        login = b.current_login()
-        st = b.state(login)
-        task_id = st.pop("active_task", None)
-        st.pop("active_thread", None)
-        st.pop("direct", None)
-        st.pop("pending_text", None)
-        st.pop("pending_from", None)
-        clear_state(b, login)
-        text = "Обращение завершено."
-        if task_id:
-            ok = await pf.set_task_status(task_id, catalog.done_status_id)
-            if ok:
-                store.set_binding_closed(task_id, int(time.time()))
-                store.set_binding_reopen(task_id, None)
-                text += f" Задача №{task_id} переведена в статус «Выполненная»."
-            else:
-                text += (
-                    f" ⚠️ Не удалось сменить статус задачи №{task_id} в Planfix — "
-                    "переведите вручную."
-                )
-            text += f" Задача: {settings.task_url_template.format(task_id=task_id)}"
-        text += "\nЧтобы создать новое обращение — выберите категорию:"
-        await b.reply(text, _menu_keyboard(catalog))
 
     @bot.button_handler("new")
     async def on_new(callback: CallbackQuery):
