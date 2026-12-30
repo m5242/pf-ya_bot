@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.git/
+.env
+bot.db
+bot.db-journal
+deploy/
+*.md

@@ -1,0 +1,13 @@
+services:
+  bot:
+    build: .
+    image: pf-ya-bot:latest
+    container_name: pf-ya-bot
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      DATABASE: /app/data/bot.db
