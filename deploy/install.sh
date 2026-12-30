@@ -1,11 +1,27 @@
 #!/usr/bin/env bash
 # Установка pf-ya_bot в docker прямо на сервере.
-# Запуск: bash deploy/install.sh  (или одной строкой сырым URL из README)
+# Запуск:
+#   bash deploy/install.sh --yandex-token ТОКЕН --planfix-token ТОКЕН \
+#       --account infars --web-port 8085 --public-url https://pf.example.com
+# Переданные флаги не спрашиваются интерактивно; ~/.env или готовый .env
+# в ~/pf-ya-bot имеют приоритет над флагами.
 set -euo pipefail
 
 REPO="https://github.com/m5242/pf-ya_bot.git"
 ARCHIVE="https://github.com/m5242/pf-ya_bot/archive/refs/heads/main.tar.gz"
 DIR="$HOME/pf-ya-bot"
+
+YK=""; PA=""; PT=""; WPF=""; PURL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yandex-token) YK="$2"; shift 2;;
+    --planfix-token) PT="$2"; shift 2;;
+    --account) PA="$2"; shift 2;;
+    --web-port) WPF="$2"; shift 2;;
+    --public-url) PURL="$2"; shift 2;;
+    *) echo "Неизвестный аргумент: $1"; exit 1;;
+  esac
+done
 
 echo ">>> [1/5] Docker"
 if ! command -v docker >/dev/null 2>&1; then
@@ -34,18 +50,27 @@ if [ -f "$HOME/.env" ]; then
 elif [ -s .env ]; then
   echo "уже существует, оставляю"
 else
-  if [ ! -r /dev/tty ]; then
-    echo "Нет терминала (tty) для ввода. Скачайте скрипт и запустите: curl -fsSL <url> -o install.sh && bash install.sh"
-    exit 1
+  PA=${PA:-infars}; WPF=${WPF:-8085}
+  missing=""
+  [ -z "$YK" ] && missing="$missing --yandex-token"
+  [ -z "$PT" ] && missing="$missing --planfix-token"
+  if [ -n "$missing" ]; then
+    if [ ! -r /dev/tty ]; then
+      echo "Не хватает обязательных параметров:$missing"
+      echo "Пример: bash install.sh --yandex-token ... --planfix-token ... --account infars --web-port 8085 --public-url https://..."
+      exit 1
+    fi
+    echo "Введите значения для .env (переданные флаги подставлены, Enter — оставить):"
+    def() { [ -n "$1" ] && echo " [$1]"; }
+    printf 'YANDEX_BOT_API_KEY%s: ' "$(def "$YK")"; read -r tmp < /dev/tty; YK=${tmp:-$YK}
+    printf 'PLANFIX_ACCOUNT%s: ' "$(def "$PA")"; read -r tmp < /dev/tty; PA=${tmp:-$PA}
+    printf 'PLANFIX_TOKEN%s: ' "$(def "$PT")"; read -r tmp < /dev/tty; PT=${tmp:-$PT}
+    printf 'WEB_PORT%s: ' "$(def "$WPF")"; read -r tmp < /dev/tty; WPF=${tmp:-$WPF}
+    printf 'PUBLIC_URL%s: ' "$(def "$PURL")"; read -r tmp < /dev/tty; PURL=${tmp:-$PURL}
   fi
-  echo "Введите значения для .env:"
-  read -rp "YANDEX_BOT_API_KEY: " YK < /dev/tty
-  read -rp "PLANFIX_ACCOUNT [infars]: " PA < /dev/tty; PA=${PA:-infars}
-  read -rp "PLANFIX_TOKEN: " PT < /dev/tty
-  read -rp "WEB_PORT [8085]: " WP < /dev/tty; WP=${WP:-8085}
-  read -rp "PUBLIC_URL (внешний URL для webhook): " PURL < /dev/tty
+  [ -n "$YK" ] && [ -n "$PT" ] || { echo "Нужны YANDEX_BOT_API_KEY и PLANFIX_TOKEN"; exit 1; }
   printf 'YANDEX_BOT_API_KEY=%s\nPLANFIX_ACCOUNT=%s\nPLANFIX_TOKEN=%s\nWEB_HOST=0.0.0.0\nWEB_PORT=%s\nPUBLIC_URL=%s\n' \
-    "$YK" "$PA" "$PT" "$WP" "$PURL" > .env
+    "$YK" "$PA" "$PT" "$WPF" "$PURL" > .env
   chmod 600 .env
 fi
 
