@@ -88,12 +88,16 @@ class WebhookTest(AioHTTPTestCase):
 class FakePF:
     """PF-клиент для webhook: список комментариев задачи и постановщик."""
 
-    def __init__(self, comments, assigner_id="user:16", fail=False):
+    def __init__(self, comments, assigner_id="user:16", fail=False, delay=0):
         self._comments = comments
         self._assigner_id = assigner_id
         self._fail = fail
+        self._delay = delay
 
     async def list_comments(self, task_id):
+        if self._delay:
+            import asyncio
+            await asyncio.sleep(self._delay)
         if self._fail:
             return None
         return self._comments
@@ -202,6 +206,53 @@ class WebhookAssignerFilterTest(AioHTTPTestCase):
         )
         self.assertEqual(resp.status, 200)
         self.assertEqual(self.tm.sent, [])
+
+    async def test_comment_marked_seen_so_poller_does_not_duplicate(self):
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга", "text": "Принято"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(self.store.is_comment_seen(1, 555))
+
+    async def test_skipped_comment_also_marked_seen(self):
+        self.pf._comments = [_comment(555, "Ольга", "Внутренняя заметка",
+                                      {"users": [{"id": "user:20"}], "groups": []})]
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга",
+                  "text": "Внутренняя заметка"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.tm.sent, [])
+        self.assertTrue(self.store.is_comment_seen(1, 555))
+
+    async def test_status_event_recorded_so_poller_does_not_duplicate(self):
+        resp = await self.client.post(
+            "/pf/event", json={"task_id": 1, "type": "status", "status": "В работе"}
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.store.get_task_status(1), "В работе")
+
+    async def test_events_of_one_task_serialize_in_arrival_order(self):
+        """Медленный webhook с комментарием пришёл первым — его сообщение тоже первое."""
+        import asyncio
+        self.pf._delay = 0.2
+        first = asyncio.create_task(self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга", "text": "Принято"},
+        ))
+        await asyncio.sleep(0.05)  # комментарий уже обрабатывается (внутри API-вызова)
+        second = asyncio.create_task(self.client.post(
+            "/pf/event", json={"task_id": 1, "type": "status", "status": "В работе"}
+        ))
+        for resp in await asyncio.gather(first, second):
+            self.assertEqual(resp.status, 200)
+        texts = [t for t, _ in self.tm.sent]
+        self.assertEqual(texts, [
+            "💬 Ольга:\nПринято",
+            "📋 Статус задачи: В работе",
+        ])
 
 
 if __name__ == "__main__":

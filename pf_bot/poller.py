@@ -94,6 +94,23 @@ class PlanfixPoller:
             return str(dt or "")
         new_comments.sort(key=lambda c: (_ts(c), c.get("id") or 0))
 
+        prev = self._store.get_task_status(task_id)
+        if info is not None:
+            self._store.set_task_status(task_id, info["name"])
+
+        # Информационную смену статуса публикуем ДО новых комментариев: время
+        # смены статуса API не отдаёт, а принятие задачи обычно предшествует
+        # ответу. Завершение/возврат в работу — после комментариев (ниже).
+        status_posted = False
+        if info is not None and binding.closed_at is None and binding.reopen_until is None:
+            is_closed_now = (
+                info["id"] in self._closed_status_ids
+                if info["id"] is not None else not info["is_active"]
+            )
+            if prev is not None and prev != info["name"] and not is_closed_now:
+                await self._post(binding, f"📋 Статус задачи: {info['name']}")
+                status_posted = True
+
         reopened = False
         for c in new_comments:
             text = _strip_html(c.get("description") or "")
@@ -123,8 +140,6 @@ class PlanfixPoller:
 
         if info is None:
             return
-        prev = self._store.get_task_status(task_id)
-        self._store.set_task_status(task_id, info["name"])
 
         is_closed = (
             info["id"] in self._closed_status_ids if info["id"] is not None
@@ -132,7 +147,7 @@ class PlanfixPoller:
         )
         closing = is_closed and binding.closed_at is None and binding.reopen_until is None
         reopening = not is_closed and binding.closed_at is not None
-        if prev is not None and prev != info["name"] and not closing and not reopening:
+        if prev is not None and prev != info["name"] and not closing and not reopening and not status_posted:
             # смена статуса без смены состояния обращения — просто информируем;
             # при закрытии/возврате в работу статус уже в финальном сообщении
             await self._post(binding, f"📋 Статус задачи: {info['name']}")

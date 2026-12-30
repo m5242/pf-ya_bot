@@ -154,6 +154,36 @@ class PollerFilterTest(unittest.TestCase):
         self._run(poller, self._binding())
         self.assertEqual(poller._tm.sent, [])
 
+    def test_status_change_posted_before_new_comments(self):
+        """Принял задачу, потом написал комментарий — в Телемосте тот же порядок."""
+        self.store.set_task_status(1, "Новая")
+        comments = [
+            {"id": 101, "description": "пф - телемост",
+             "owner": {"name": "Валентин"},
+             "recipients": {"users": [{"id": "user:16"}], "groups": []}},
+        ]
+        pf = FakePF(comments, {"id": 2, "name": "В работе", "is_active": True, "assigner": "user:16"})
+        poller = PlanfixPoller(self.store, pf, FakeTM())
+        self._run(poller, self._binding())
+        texts = [t for t, _ in poller._tm.sent]
+        self.assertEqual(texts, [
+            "📋 Статус задачи: В работе",
+            "💬 Валентин:\nпф - телемост",
+        ])
+
+    def test_no_status_message_without_change(self):
+        self.store.set_task_status(1, "В работе")
+        comments = [
+            {"id": 101, "description": "просто комментарий",
+             "owner": {"name": "Валентин"},
+             "recipients": {"users": [{"id": "user:16"}], "groups": []}},
+        ]
+        pf = FakePF(comments, {"id": 2, "name": "В работе", "is_active": True, "assigner": "user:16"})
+        poller = PlanfixPoller(self.store, pf, FakeTM())
+        self._run(poller, self._binding())
+        texts = [t for t, _ in poller._tm.sent]
+        self.assertEqual(texts, ["💬 Валентин:\nпросто комментарий"])
+
 
 if __name__ == "__main__":
     unittest.main()
