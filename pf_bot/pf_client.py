@@ -6,9 +6,50 @@ import aiohttp
 from loguru import logger
 
 
+def _recipient_ids(value: Any) -> set:
+    """ids из произвольного представления списка получателей Planfix (строка/список/объекты)."""
+    ids = set()
+    if not value:
+        return ids
+    if isinstance(value, str):
+        return {v for v in value.split() if v}
+    if isinstance(value, dict):
+        value = [value]
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                if item:
+                    ids.add(item)
+            elif isinstance(item, dict):
+                i = item.get("id")
+                if i:
+                    ids.add(str(i))
+    return ids
+
+
+def assigner_notified(recipients: Any, assigner_id: Optional[str]) -> Optional[bool]:
+    """Уведомлён ли постановщик задачи: напрямую (его id) или через роль assigner.
+
+    Возвращает None, если поле recipients не вернулось — в этом случае сообщение
+    не фильтруем, чтобы не терять ответы поддержки.
+    """
+    if recipients is None:
+        return None
+    if isinstance(recipients, dict):
+        users = _recipient_ids(recipients.get("users"))
+        roles = _recipient_ids(recipients.get("roles"))
+    else:
+        # плоский список/строка: роли от пользователей неотличимы
+        users, roles = _recipient_ids(recipients), set()
+    if "assigner" in roles:
+        return True
+    if assigner_id and str(assigner_id) in users:
+        return True
+    return False
+
+
 class PlanfixClient:
     """Клиент Planfix REST API (только платные/премиум аккаунты)."""
-
     def __init__(self, base_url: str, token: str):
         self._base = base_url.rstrip("/")
         self._session = aiohttp.ClientSession(
@@ -228,20 +269,23 @@ class PlanfixClient:
         return False
 
     async def get_task_status_info(self, task_id: int) -> Optional[Dict[str, Any]]:
-        """Статус задачи: {"id", "name", "is_active"} (isActive из Planfix)."""
-        data = await self._request("GET", f"/task/{task_id}?fields=status")
+        """Статус задачи: {"id", "name", "is_active", "assigner"} (isActive из Planfix)."""
+        data = await self._request("GET", f"/task/{task_id}?fields=status,assigner")
         if not data:
             return None
         t = data.get("task", data)
+        assigner = t.get("assigner")
+        assigner_id = assigner.get("id") if isinstance(assigner, dict) else None
         status = t.get("status")
         if isinstance(status, dict):
             return {
                 "id": status.get("id"),
                 "name": status.get("name") or str(status.get("id")),
                 "is_active": bool(status.get("isActive")),
+                "assigner": assigner_id,
             }
         if isinstance(status, str):
-            return {"id": None, "name": status, "is_active": True}
+            return {"id": None, "name": status, "is_active": True, "assigner": assigner_id}
         return None
 
     async def set_task_status(self, task_id: int, status_id: int) -> bool:
@@ -260,13 +304,26 @@ class PlanfixClient:
         data = await self._request("POST", f"/task/{task_id}/comments/list", {
             "offset": 0,
             "pageSize": 50,
-            "fields": "id,description,owner,dateTime",
+            "fields": "id,description,owner,dateTime,recipients",
             "typeList": "Comments",
             "resultOrder": [{"field": "dateTime", "direction": "Desc"}, {"field": "id", "direction": "Desc"}],
         })
         if not data:
             return None
         return data.get("comments", [])
+
+    async def get_comment_recipients(self, comment_id: Any) -> Optional[Any]:
+        """Поле recipients комментария (кто уведомлён) или None при ошибке."""
+        cid = str(comment_id).strip()
+        if not cid.isdigit():
+            return None
+        data = await self._request("GET", f"/comment/{cid}?fields=recipients")
+        if not data:
+            return None
+        c = data.get("comment", data)
+        if not isinstance(c, dict):
+            return None
+        return c.get("recipients")
 
     async def get_task_status(self, task_id: int) -> Optional[str]:
         data = await self._request("GET", f"/task/{task_id}?fields=status")

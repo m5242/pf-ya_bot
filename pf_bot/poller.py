@@ -6,7 +6,7 @@ from typing import List, Optional
 
 from loguru import logger
 
-from .pf_client import PlanfixClient
+from .pf_client import PlanfixClient, assigner_notified
 from .store import Store, TaskBinding
 from .tm_client import TelemostClient
 
@@ -71,6 +71,9 @@ class PlanfixPoller:
         task_id = binding.task_id
         first = self._store.get_task_status(task_id) is None
 
+        info = await self._pf.get_task_status_info(task_id)
+        assigner_id = (info or {}).get("assigner")
+
         comments = await self._pf.list_comments(task_id)
         new_comments = []
         for c in comments or []:
@@ -97,6 +100,13 @@ class PlanfixPoller:
             if not text or text.startswith(TELEmost_PREFIX):
                 continue  # свои комментарии из Телемоста не дублируем обратно
             author = (c.get("owner") or {}).get("name") or "Planfix"
+            # в Телемост уходит только то, что адресовано постановщику задачи
+            if assigner_notified(c.get("recipients"), assigner_id) is False:
+                logger.info(
+                    "Комментарий {} задачи {} не уведомляет постановщика — в Телемост не уходит",
+                    c.get("id"), task_id,
+                )
+                continue
             # комментарий по завершённому обращению открывает его снова на 3 суток
             if binding.closed_at is not None and not reopened:
                 reopened = True
@@ -111,7 +121,6 @@ class PlanfixPoller:
                 )
             await self._post(binding, f"💬 {author}:\n{text}")
 
-        info = await self._pf.get_task_status_info(task_id)
         if info is None:
             return
         prev = self._store.get_task_status(task_id)

@@ -26,7 +26,7 @@ async def main() -> None:
     # не должна блокировать webhook и polling
     first_load = asyncio.create_task(pf.load_users())
 
-    app = create_app(store, tm)
+    app = create_app(store, tm, pf)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, settings.web_host, settings.web_port)
