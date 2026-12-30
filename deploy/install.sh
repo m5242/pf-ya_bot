@@ -34,12 +34,16 @@ if [ -f "$HOME/.env" ]; then
 elif [ -s .env ]; then
   echo "уже существует, оставляю"
 else
+  if [ ! -r /dev/tty ]; then
+    echo "Нет терминала (tty) для ввода. Скачайте скрипт и запустите: curl -fsSL <url> -o install.sh && bash install.sh"
+    exit 1
+  fi
   echo "Введите значения для .env:"
-  read -rp "YANDEX_BOT_API_KEY: " YK
-  read -rp "PLANFIX_ACCOUNT [infars]: " PA; PA=${PA:-infars}
-  read -rp "PLANFIX_TOKEN: " PT
-  read -rp "WEB_PORT [8085]: " WP; WP=${WP:-8085}
-  read -rp "PUBLIC_URL (внешний URL для webhook): " PURL
+  read -rp "YANDEX_BOT_API_KEY: " YK < /dev/tty
+  read -rp "PLANFIX_ACCOUNT [infars]: " PA < /dev/tty; PA=${PA:-infars}
+  read -rp "PLANFIX_TOKEN: " PT < /dev/tty
+  read -rp "WEB_PORT [8085]: " WP < /dev/tty; WP=${WP:-8085}
+  read -rp "PUBLIC_URL (внешний URL для webhook): " PURL < /dev/tty
   printf 'YANDEX_BOT_API_KEY=%s\nPLANFIX_ACCOUNT=%s\nPLANFIX_TOKEN=%s\nWEB_HOST=0.0.0.0\nWEB_PORT=%s\nPUBLIC_URL=%s\n' \
     "$YK" "$PA" "$PT" "$WP" "$PURL" > .env
   chmod 600 .env
@@ -53,7 +57,7 @@ for cand in "$HOME/bot.db" "$HOME/pf-ya-bot.db" "$HOME/pf-ya_bot.db" "$OLDPWD/bo
 done
 [ -f data/bot.db ] || echo "bot.db не найден — стартует с чистой базы (треды привяжутся заново)"
 
-WP=$(grep -E '^WEB_PORT=' .env | cut -d= -f2 | tr -d '[:space:]'); WP=${WP:-8085}
+WP=$(grep -m1 -E '^WEB_PORT=[0-9]+' .env | cut -d= -f2 | tr -dc '0-9'); WP=${WP:-8085}
 
 echo ">>> [5/5] Сборка и запуск (порт $WP)"
 $DOCKER build -t pf-ya-bot:latest .
