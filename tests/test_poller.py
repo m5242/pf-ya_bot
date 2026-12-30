@@ -27,8 +27,9 @@ class StripHtmlTest(unittest.TestCase):
 
 
 class AssignerNotifiedTest(unittest.TestCase):
-    def test_none_recipients_means_unknown(self):
-        self.assertIsNone(assigner_notified(None, "user:16"))
+    def test_none_recipients_means_not_notified(self):
+        # Planfix отдаёт recipients=null, когда комментарий никого не уведомляет
+        self.assertFalse(assigner_notified(None, "user:16"))
 
     def test_assigner_user_notified(self):
         rec = {"users": [{"id": "user:16"}, {"id": "user:20"}], "roles": []}
@@ -41,6 +42,11 @@ class AssignerNotifiedTest(unittest.TestCase):
     def test_roles_as_space_string(self):
         rec = {"users": "", "roles": "auditor assigner"}
         self.assertTrue(assigner_notified(rec, None))
+
+    def test_users_list_without_roles_key(self):
+        # боевой формат Planfix: roles может отсутствовать
+        rec = {"users": [{"id": "user:16", "name": "Иван"}], "groups": []}
+        self.assertTrue(assigner_notified(rec, "user:16"))
 
     def test_other_users_only(self):
         rec = {"users": [{"id": "user:20"}], "roles": ["assignee"]}
@@ -126,15 +132,16 @@ class PollerFilterTest(unittest.TestCase):
         self._run(poller, self._binding())
         self.assertEqual(len(poller._tm.sent), 1)
 
-    def test_missing_recipients_keeps_old_behavior(self):
+    def test_missing_recipients_skipped(self):
+        # Planfix отдаёт recipients=null, когда никого не уведомили — не дублируем
         self.store.set_task_status(1, "В работе")
         comments = [
-            {"id": 101, "description": "Старый формат без recipients",
+            {"id": 101, "description": "Комментарий без уведомлений",
              "owner": {"name": "Ольга"}},
         ]
         poller = PlanfixPoller(self.store, FakePF(comments, {"id": 1, "name": "В работе", "is_active": True, "assigner": "user:16"}), FakeTM())
         self._run(poller, self._binding())
-        self.assertEqual(len(poller._tm.sent), 1)
+        self.assertEqual(poller._tm.sent, [])
 
     def test_own_telemost_comment_still_skipped(self):
         self.store.set_task_status(1, "В работе")

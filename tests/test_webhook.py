@@ -86,19 +86,30 @@ class WebhookTest(AioHTTPTestCase):
 
 
 class FakePF:
-    """PF-клиент для webhook: recipients комментария и постановщик задачи."""
+    """PF-клиент для webhook: список комментариев задачи и постановщик."""
 
-    def __init__(self, recipients, assigner_id="user:16"):
-        self._recipients = recipients
+    def __init__(self, comments, assigner_id="user:16", fail=False):
+        self._comments = comments
         self._assigner_id = assigner_id
-        self.asked = []
+        self._fail = fail
+
+    async def list_comments(self, task_id):
+        if self._fail:
+            return None
+        return self._comments
 
     async def get_comment_recipients(self, comment_id):
-        self.asked.append(comment_id)
-        return self._recipients
+        for c in self._comments or []:
+            if c.get("id") == comment_id:
+                return c.get("recipients")
+        return None
 
     async def get_task_status_info(self, task_id):
         return {"id": 1, "name": "В работе", "is_active": True, "assigner": self._assigner_id}
+
+
+def _comment(cid, author, text, recipients):
+    return {"id": cid, "description": text, "owner": {"name": author}, "recipients": recipients}
 
 
 class WebhookAssignerFilterTest(AioHTTPTestCase):
@@ -110,41 +121,87 @@ class WebhookAssignerFilterTest(AioHTTPTestCase):
         self.addCleanup(self.store._conn.close)
         self.store.bind_task(1, "ivan@infars.ru", 10)
         self.tm = FakeTM()
-        self.pf = FakePF({"users": [{"id": "user:16"}], "roles": []})
+        self.pf = FakePF([_comment(555, "Ольга", "Принято", {"users": [{"id": "user:16"}], "groups": []})])
         self.addCleanup(os.unlink, path)
         return create_app(self.store, self.tm, self.pf)
 
     async def test_comment_notifying_assigner_goes_to_thread(self):
         resp = await self.client.post(
             "/pf/event",
-            json={"task_id": 1, "type": "comment", "author": "Ольга",
-                  "text": "Принято", "comment_id": 555},
+            json={"task_id": 1, "type": "comment", "author": "Ольга", "text": "Принято"},
         )
         self.assertEqual(resp.status, 200)
         self.assertEqual(len(self.tm.sent), 1)
-        self.assertEqual(self.pf.asked, [555])
 
-    async def test_comment_without_assigner_notification_skipped(self):
-        self.pf._recipients = {"users": [{"id": "user:20"}], "roles": ["assignee"]}
+    async def test_comment_found_by_author_and_text(self):
+        """Сценарий присылает HTML-текст — сопоставление идёт по очищенному тексту."""
+        self.pf._comments = [
+            _comment(556, "Ольга", "Внутренняя заметка", {"users": [{"id": "user:20"}], "groups": []}),
+            _comment(555, "Ольга", "Принято", {"users": [{"id": "user:16"}], "groups": []}),
+        ]
         resp = await self.client.post(
             "/pf/event",
             json={"task_id": 1, "type": "comment", "author": "Ольга",
-                  "text": "Внутренняя заметка", "comment_id": 555},
+                  "text": "<p>Внутренняя заметка</p>"},
         )
         self.assertEqual(resp.status, 200)
         self.assertEqual(await resp.json(), {"ok": True, "skipped": "no_assigner_notification"})
         self.assertEqual(self.tm.sent, [])
 
-    async def test_comment_without_comment_id_keeps_old_behavior(self):
-        """Без comment_id в теле сценария фильтровать нечего — сообщение уходит."""
-        self.pf._recipients = {"users": [{"id": "user:20"}], "roles": []}
+    async def test_comment_without_assigner_notification_skipped(self):
+        self.pf._comments = [_comment(555, "Ольга", "Внутренняя заметка",
+                                      {"users": [{"id": "user:20"}], "groups": []})]
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга",
+                  "text": "Внутренняя заметка"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(await resp.json(), {"ok": True, "skipped": "no_assigner_notification"})
+        self.assertEqual(self.tm.sent, [])
+
+    async def test_null_recipients_means_not_notified(self):
+        self.pf._comments = [_comment(555, "Ольга", "Никому не адресовано", None)]
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга",
+                  "text": "Никому не адресовано"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.tm.sent, [])
+
+    async def test_author_not_found_falls_back_to_latest(self):
+        """Не нашли автора/текст — судим по самому свежему комментарию."""
+        self.pf._comments = [_comment(555, "Ольга", "Внутренняя заметка",
+                                      {"users": [{"id": "user:20"}], "groups": []})]
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Неизвестный", "text": "??"},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.tm.sent, [])
+
+    async def test_api_failure_keeps_old_behavior(self):
+        """Planfix недоступен — не теряем ответ, сообщение уходит."""
+        self.pf._fail = True
         resp = await self.client.post(
             "/pf/event",
             json={"task_id": 1, "type": "comment", "author": "Ольга", "text": "hi"},
         )
         self.assertEqual(resp.status, 200)
         self.assertEqual(len(self.tm.sent), 1)
-        self.assertEqual(self.pf.asked, [])
+
+    async def test_comment_id_still_honored_if_sent(self):
+        """Если сценарий когда-нибудь пришлёт comment_id — используем его."""
+        self.pf._comments = [_comment(555, "Ольга", "Внутренняя заметка",
+                                      {"users": [{"id": "user:20"}], "groups": []})]
+        resp = await self.client.post(
+            "/pf/event",
+            json={"task_id": 1, "type": "comment", "author": "Ольга",
+                  "text": "другой текст", "comment_id": 555},
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(self.tm.sent, [])
 
 
 if __name__ == "__main__":

@@ -101,7 +101,7 @@ class PlanfixPoller:
                 continue  # свои комментарии из Телемоста не дублируем обратно
             author = (c.get("owner") or {}).get("name") or "Planfix"
             # в Телемост уходит только то, что адресовано постановщику задачи
-            if assigner_notified(c.get("recipients"), assigner_id) is False:
+            if not assigner_notified(c.get("recipients"), assigner_id):
                 logger.info(
                     "Комментарий {} задачи {} не уведомляет постановщика — в Телемост не уходит",
                     c.get("id"), task_id,

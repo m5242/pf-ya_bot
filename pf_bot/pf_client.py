@@ -27,14 +27,14 @@ def _recipient_ids(value: Any) -> set:
     return ids
 
 
-def assigner_notified(recipients: Any, assigner_id: Optional[str]) -> Optional[bool]:
+def assigner_notified(recipients: Any, assigner_id: Optional[str]) -> bool:
     """Уведомлён ли постановщик задачи: напрямую (его id) или через роль assigner.
 
-    Возвращает None, если поле recipients не вернулось — в этом случае сообщение
-    не фильтруем, чтобы не терять ответы поддержки.
+    Planfix возвращает recipients=null, когда комментарий никого не уведомляет
+    (проверено на боевом аккаунте), — такой комментарий в Телемост не уходит.
     """
     if recipients is None:
-        return None
+        return False
     if isinstance(recipients, dict):
         users = _recipient_ids(recipients.get("users"))
         roles = _recipient_ids(recipients.get("roles"))
